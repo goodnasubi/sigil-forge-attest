@@ -70,6 +70,34 @@ pub struct Envelope {
   signature: String,
 }
 
+// 署名側（段 2 の CLI）が、構造体の欄を直接書かずに作るための入口。値の検査は、作った後の `parse_envelope` が行う。
+pub fn dependency_new(name: String, source: String, pin: String, sha256: String) -> Dependency
+  intent "依存の宣言を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Dependency { name: name, source: source, pin: pin, sha256: sha256 };
+}
+
+pub fn payload_new(artifact_kind: String, artifact_name: String, artifact_version: String, artifact_sha256: String, built_at: String, source_repo: String, source_commit: String, dependencies: List<Dependency>) -> Payload
+  intent "ペイロードを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Payload { artifact_kind: artifact_kind, artifact_name: artifact_name, artifact_version: artifact_version, artifact_sha256: artifact_sha256, built_at: built_at, source_repo: source_repo, source_commit: source_commit, dependencies: dependencies };
+}
+
+pub fn envelope_new(key_id: String, payload: Payload, signature: String) -> Envelope
+  intent "v1・ecdsa-p256-sha256 のエンベロープを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Envelope { version: "v1", alg: "ecdsa-p256-sha256", key_id: key_id, payload: payload, signature: signature };
+}
+
 pub enum EnvelopeError {
   // 入力が上限を超える（証明 256 KiB・依存 1,024 件）。
   TooLarge,

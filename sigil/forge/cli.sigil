@@ -1,0 +1,560 @@
+// forge-attest のローカル CLI（ADR 0076 決定 7 の段 2）: `sign`・`verify`・`check-deps`。
+//
+// 使い方（`sigil run --raw-argv forge/cli.sigil main <コマンド> …`、または `sigil build --raw-argv` の実行ファイル）:
+//   sign   --key 秘密鍵 --trust-bundle 信頼束 --revocations 失効一覧 --artifact 成果物 --out 証明の出力
+//          --kind 種別 --version 版 --built-at RFC3339 --source-repo 元 --source-commit コミット [--name 名前] [--dep 名前,出所,pin,sha256]…
+//          （時刻: --time-lower 秒 --time-upper 秒、または --clock-error 秒。--clock-error は壁時計 ± 秒。時刻の同期の保証は段 4 の範囲）
+//   verify --artifact 成果物 --trust-bundle 信頼束 --revocations 失効一覧 --lock ロック表 --allowlist 許可表
+//          [--attest 証明（なければ Unsigned）] [--policy ポリシー] [--measured 名前:sha256]… [--report 出力] （時刻は sign と同じ）
+//   check-deps --lock ロック表 --allowlist 許可表 (--attest 証明 | --dep 名前,出所,pin,sha256 …) [--measured 名前:sha256]… [--report 出力]
+//          （証明の署名は検証しない。段 1 の依存許可表・ハッシュ照合をローカルで実行するだけ。実運用の形式・CI 連携は段 3）
+//
+// 終了コード（決定 5）: 0 `Verified` または期限内 `warn` の許容警告／1 検証失敗・ポリシー遮断／2 入力不正・鍵権限違反・時刻なしなどの実行エラー。
+// 標準出力には、検証の結果の構造化レポート JSON（1 行）か、署名の結果（key_id と SHA-256）だけを出す。標準エラーには固定の文言だけを出す
+// （鍵・`Secret` の中身・未検証の生のバイト列・ファイルの内容は出さない）。
+
+module forge.cli
+  targets server
+  trust none
+
+use forge.args.Args;
+use forge.args.all;
+use forge.args.opt;
+use forge.args.parse_args;
+use forge.args.parse_nat;
+use forge.args.split_on;
+use forge.codec.dec;
+use forge.codec.is_lower_hex;
+use forge.deps.MeasuredDep;
+use forge.deps.check_dependencies;
+use forge.deps.max_table_bytes;
+use forge.deps.measured_dep;
+use forge.deps.parse_allowlist;
+use forge.deps.parse_lock;
+use forge.envelope.Dependency;
+use forge.envelope.canonical_envelope;
+use forge.envelope.dependency_new;
+use forge.envelope.envelope_new;
+use forge.envelope.max_envelope_bytes;
+use forge.envelope.parse_envelope;
+use forge.envelope.payload_new;
+use forge.envelope.signing_input;
+use forge.keys.TimeInterval;
+use forge.keys.find_key;
+use forge.keys.is_revoked;
+use forge.keys.max_bundle_bytes;
+use forge.keys.parse_revocations;
+use forge.keys.parse_trust_bundle;
+use forge.keys.time_interval;
+use forge.keys.within;
+use forge.policy.Action;
+use forge.policy.Verdict;
+use forge.policy.action_code;
+use forge.policy.max_policy_bytes;
+use forge.policy.mode_name;
+use forge.policy.verdict_code;
+use forge.policy.verdict_name;
+use forge.report.report_artifact;
+use forge.report.report_dependency;
+use forge.report.report_input;
+use forge.report.report_json;
+use forge.sign.key_id_of;
+use forge.sign.sign_message;
+use forge.store.load_private_key;
+use forge.store.read_limited;
+use forge.store.sha256_file;
+use forge.store.write_new;
+use forge.verify.verify;
+
+fn usage() -> String
+  intent "使い方の 1 行"
+  requires none
+  ensures none
+  effects none
+{
+  return "usage: forge-attest (sign | verify | check-deps) --flag value ... (see forge/cli.sigil)";
+}
+
+fn io_message(what: &String, code: Int) -> String
+  intent "ファイル操作の失敗の文言（番号は forge.store のもの。鍵の中身・ファイルの内容は含めない）"
+  requires none
+  ensures none
+  effects none
+{
+  let why = match code {
+    1 => "cannot be opened (missing, a symlink, or not accessible)",
+    2 => "has permissions that are too open (group/other bits must be 0; chmod 600)",
+    3 => "is not a regular file",
+    4 => "is too large",
+    5 => "is not a valid 32-byte P-256 private scalar",
+    6 => "could not be read completely",
+    _ => "could not be written (it may already exist)",
+  };
+  return join3(&what, &" ", &why);
+}
+
+fn join3(a: &String, b: &String, c: &String) -> String
+  intent "3 つの文字列を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = a.as_bytes();
+  out.extend(&b.as_bytes());
+  out.extend(&c.as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn need(a: &Args, name: &String) -> Result<String, String>
+  intent "必須の旗の値（なければ文言つきの失敗）"
+  requires none
+  ensures none
+  effects none
+{
+  return opt(&a, &name).ok_or(join3(&"missing required flag --", &name, &""));
+}
+
+fn time_of_args(a: &Args) -> Result<TimeInterval, String>
+  intent "時刻の誤差区間（--time-lower/--time-upper、または --clock-error。どちらもなければ失敗）"
+  requires none
+  ensures none
+  effects clock
+{
+  let lo = opt(&a, &"time-lower");
+  let hi = opt(&a, &"time-upper");
+  let ce = opt(&a, &"clock-error");
+  let has_explicit = lo.is_some() || hi.is_some();
+  if has_explicit && ce.is_some() {
+    return Err("give either --time-lower/--time-upper or --clock-error, not both");
+  }
+  if has_explicit {
+    let l = parse_nat(&lo.ok_or("missing required flag --time-lower")?).ok_or("--time-lower is not a non-negative integer")?;
+    let h = parse_nat(&hi.ok_or("missing required flag --time-upper")?).ok_or("--time-upper is not a non-negative integer")?;
+    return time_interval(l, h).ok_or("time interval is invalid (lower must be <= upper)");
+  }
+  let e = parse_nat(&ce.ok_or("time is unavailable: give --time-lower/--time-upper or --clock-error")?).ok_or("--clock-error is not a non-negative integer")?;
+  if e > 3600 {
+    return Err("--clock-error must be at most 3600 seconds");
+  }
+  let now = clock.unix_seconds().ok_or("the system clock is unavailable")?;
+  return time_interval(now - e, now + e).ok_or("time interval is invalid");
+}
+
+fn read_input(a: &Args, flag: &String, limit: Int) -> Result<Bytes, String>
+  intent "旗のパスのファイルを、上限つきで読む"
+  requires none
+  ensures none
+  effects fs
+{
+  let path = need(&a, &flag)?;
+  return read_limited(&path, limit).map_err(|c| io_message(&join3(&"--", &flag, &" file"), c));
+}
+
+fn read_optional(a: &Args, flag: &String, limit: Int) -> Result<Option<Bytes>, String>
+  intent "任意の旗のファイル（旗がなければ None。あれば読めなければ失敗）"
+  requires none
+  ensures none
+  effects fs
+{
+  return match opt(&a, &flag) {
+    None => Ok(None),
+    Some(path) => read_limited(&path, limit).map(|b| Some(b)).map_err(|c| io_message(&join3(&"--", &flag, &" file"), c)),
+  };
+}
+
+fn basename(path: &String) -> String
+  intent "パスの最後の成分（なければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return Path.new(&path).file_name().unwrap_or("");
+}
+
+fn split_last_colon(s: &String) -> List<String>
+  intent "最後のコロンで 2 つに分ける（名前にコロンを含められる。コロンがなければ 1 要素）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut last = 0 - 1;
+  let mut i = 0;
+  while i < b.byte_len() {
+    if b.get(i).unwrap_or(0) == 58 {
+      last = i;
+    }
+    i = i + 1;
+  }
+  let mut out = List.new();
+  if last < 0 {
+    out.push(s.clone());
+    return out;
+  }
+  out.push(b.slice(0, last).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or(""));
+  out.push(b.slice(last + 1, b.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or(""));
+  return out;
+}
+
+fn parse_measured(items: &List<String>) -> Result<List<MeasuredDep>, String>
+  intent "`--measured 名前:sha256` の一覧を読む（形が違えば失敗）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let item = items.get(i).map(|v| v.clone()).unwrap_or("");
+    let parts = split_last_colon(&item);
+    let name = parts.get(0).map(|v| v.clone()).unwrap_or("");
+    let sha = parts.get(1).map(|v| v.clone()).unwrap_or("");
+    if parts.len() != 2 {
+      return Err("--measured must be name:sha256");
+    }
+    if name.byte_len() == 0 || sha.byte_len() != 64 || !is_lower_hex(&sha) {
+      return Err("--measured must be name:sha256 (64 lowercase hex digits)");
+    }
+    out.push(measured_dep(name, sha));
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+fn parse_deps(items: &List<String>) -> Result<List<Dependency>, String>
+  intent "`--dep 名前,出所,pin,sha256` の一覧を読む（4 欄でなければ失敗。値の形式の検査は、作ったエンベロープの厳格な読み取りが行う）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let item = items.get(i).map(|v| v.clone()).unwrap_or("");
+    let parts = split_on(&item, 44);
+    if parts.len() != 4 {
+      return Err("--dep must be name,source,pin,sha256");
+    }
+    out.push(dependency_new(parts.get(0).map(|v| v.clone()).unwrap_or(""), parts.get(1).map(|v| v.clone()).unwrap_or(""), parts.get(2).map(|v| v.clone()).unwrap_or(""), parts.get(3).map(|v| v.clone()).unwrap_or("")));
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+// ---- sign ----
+
+fn sign_inner(a: &Args) -> Result<String, String>
+  intent "署名する（鍵が信頼束で active・用途が ci-build か release・失効なし・期間内であることを確かめてから）。成功は 1 行の文言"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let iv = time_of_args(&a)?;
+  let key_path = need(&a, &"key")?;
+  let artifact = need(&a, &"artifact")?;
+  let out_path = need(&a, &"out")?;
+  let kind = need(&a, &"kind")?;
+  let version = need(&a, &"version")?;
+  let built_at = need(&a, &"built-at")?;
+  let repo = need(&a, &"source-repo")?;
+  let commit = need(&a, &"source-commit")?;
+  let name = opt(&a, &"name").unwrap_or(basename(&artifact));
+  let deps = parse_deps(&all(&a, &"dep"))?;
+  let bundle_bytes = read_input(&a, &"trust-bundle", max_bundle_bytes())?;
+  let bundle = parse_trust_bundle(&bundle_bytes).map_err(|e| "the trust bundle is invalid")?;
+  let revs_bytes = read_input(&a, &"revocations", max_bundle_bytes())?;
+  let revs = parse_revocations(&revs_bytes, &bundle, &iv).map_err(|e| "the revocation list is invalid or its signature does not verify")?;
+  // 鍵（権限・symlink の検査は load_private_key の中）。
+  let private_key = load_private_key(&key_path).map_err(|c| io_message(&"the key file", c))?;
+  let public_key = ecdsa_p256_public_key(&private_key).to_bytes();
+  let kid = key_id_of(&public_key);
+  let entry = find_key(&bundle, &kid).ok_or("the signing key is not in the trust bundle")?;
+  if !ct_eq(&entry.public_key, &public_key) {
+    return Err("the signing key does not match the trust bundle entry");
+  }
+  if is_revoked(&revs, &kid) {
+    return Err("the signing key is revoked");
+  }
+  if entry.status != "active" {
+    return Err("the signing key is not active (verify_only keys cannot sign)");
+  }
+  if entry.scope != "ci-build" && entry.scope != "release" {
+    return Err("the signing key's scope is not ci-build or release");
+  }
+  if !within(&iv, entry.not_before, entry.not_after) {
+    return Err("the signing key is outside its validity period");
+  }
+  let (sha, size) = sha256_file(&artifact).map_err(|c| io_message(&"the artifact", c))?;
+  let payload = payload_new(kind, name, version, sha.clone(), built_at, repo, commit, deps);
+  let sig = sign_message(&private_key, &signing_input(&payload)).map_err(|e| "signing failed")?;
+  let bytes = canonical_envelope(&envelope_new(kid.clone(), payload, sig));
+  // 書く前に、厳格な読み取りで通ることを確かめる（欄の形式の不正は、ここで止まる。何も書かない）。
+  let checked = parse_envelope(&bytes).map_err(|e| "an attestation field is invalid (check kind, version, built-at, source and dependency values)")?;
+  write_new(&out_path, &bytes).map_err(|c| io_message(&"the output file", c))?;
+  return Ok(join3(&"signed key_id=", &kid, &join3(&" sha256=", &sha, &join3(&" size=", &dec(size), &""))));
+}
+
+fn cmd_sign(a: &Args) -> Int
+  intent "sign を実行し、終了コードを返す"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let r = sign_inner(&a);
+  match r {
+    Ok(m) => {
+      console.log(&m);
+      return 0;
+    }
+    Err(m) => {
+      console.err(&join3(&"forge-attest: ", &m, &""));
+      return 2;
+    }
+  }
+}
+
+// ---- verify ----
+
+fn action_name(a: &Action) -> String
+  intent "動作の名前（レポート用）"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Action.Pass => "pass",
+    Action.PassWarn => "pass_warn",
+    Action.Block => "block",
+  };
+}
+
+fn emit(report: &Bytes, report_path: &Option<String>) -> Result<Unit, String>
+  intent "レポートを標準出力へ 1 行出し、--report があればファイルにも書く（書けなければ失敗）"
+  requires none
+  ensures none
+  effects console, fs
+{
+  let text = report.to_string_utf8().unwrap_or("");
+  let n = text.byte_len();
+  let line = text.as_bytes().slice(0, n - 1).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+  match report_path {
+    None => {}
+    Some(p) => {
+      write_new(&p, &report).map_err(|c| io_message(&"the report file", c))?;
+    }
+  }
+  console.log(&line);
+  return Ok(unit_value());
+}
+
+fn unit_value()
+  intent "Unit の値を作る"
+  requires none
+  ensures none
+  effects none
+{}
+
+fn verify_inner(a: &Args) -> Result<Int, String>
+  intent "検証して、レポートを出し、終了コード（0 または 1）を返す"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let iv = time_of_args(&a)?;
+  let artifact = need(&a, &"artifact")?;
+  let (sha, size) = sha256_file(&artifact).map_err(|c| io_message(&"the artifact", c))?;
+  let bundle = read_input(&a, &"trust-bundle", max_bundle_bytes())?;
+  let revs = read_input(&a, &"revocations", max_bundle_bytes())?;
+  let lock = read_input(&a, &"lock", max_table_bytes())?;
+  let allow = read_input(&a, &"allowlist", max_table_bytes())?;
+  let attest = read_optional(&a, &"attest", max_envelope_bytes())?;
+  let policy = read_optional(&a, &"policy", max_policy_bytes())?;
+  let measured = parse_measured(&all(&a, &"measured"))?;
+  let report_path = opt(&a, &"report");
+  let o = verify(&attest, &sha, &bundle, &revs, &Some(iv.clone()), &lock, &allow, &measured, &policy);
+  let mut failures = List.new();
+  match o.verdict {
+    Verdict.UnverifiedDependency => {
+      failures.push(report_dependency(o.dep_name.clone(), o.reason - 50));
+    }
+    _ => {}
+  }
+  let art = report_artifact(basename(&artifact), sha.clone(), size);
+  let r = report_input("verify", Some(art), failures, o.key_id.clone(), mode_name(&o.mode), o.reason, verdict_code(&o.verdict), verdict_name(&o.verdict), action_name(&o.action), Some((iv.lower_secs, iv.upper_secs)), o.warn_expired);
+  emit(&report_json(&r), &report_path)?;
+  return Ok(match action_code(&o.action) == 2 {
+    true => 1,
+    false => 0,
+  });
+}
+
+fn cmd_verify(a: &Args) -> Int
+  intent "verify を実行し、終了コードを返す"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let r = verify_inner(&a);
+  match r {
+    Ok(code) => {
+      return code;
+    }
+    Err(m) => {
+      console.err(&join3(&"forge-attest: ", &m, &""));
+      return 2;
+    }
+  }
+}
+
+// ---- check-deps ----
+
+fn deps_of(attest_flag: &Option<String>, dep_flags: &List<String>) -> Result<List<Dependency>, String>
+  intent "依存の宣言（--attest の証明のペイロード、または --dep の一覧）"
+  requires none
+  ensures none
+  effects fs
+{
+  return match attest_flag {
+    Some(p) => attest_deps(&p),
+    None => parse_deps(&dep_flags),
+  };
+}
+
+fn attest_deps(path: &String) -> Result<List<Dependency>, String>
+  intent "証明ファイル（署名は検証しない）のペイロードの依存"
+  requires none
+  ensures none
+  effects fs
+{
+  let bytes = read_limited(&path, max_envelope_bytes()).map_err(|c| io_message(&"the attestation file", c))?;
+  let env = parse_envelope(&bytes).map_err(|e| "the attestation file is not a valid v1 attestation")?;
+  return Ok(env.payload.dependencies);
+}
+
+fn check_deps_inner(a: &Args) -> Result<Int, String>
+  intent "依存の許可表・ロック表・実測のハッシュを照合して、レポートを出し、終了コード（0 または 1）を返す"
+  requires none
+  ensures none
+  effects console, fs
+{
+  let lock_bytes = read_input(&a, &"lock", max_table_bytes())?;
+  let allow_bytes = read_input(&a, &"allowlist", max_table_bytes())?;
+  let measured = parse_measured(&all(&a, &"measured"))?;
+  let report_path = opt(&a, &"report");
+  let dep_flags = all(&a, &"dep");
+  let attest_flag = opt(&a, &"attest");
+  if attest_flag.is_some() && dep_flags.len() > 0 {
+    return Err("give either --attest or --dep, not both");
+  }
+  if attest_flag.is_none() && dep_flags.len() == 0 {
+    return Err("give --attest or at least one --dep");
+  }
+  let deps = deps_of(&attest_flag, &dep_flags)?;
+  let mut failures = List.new();
+  let mut verdict = Verdict.Verified;
+  let mut reason = 0;
+  match parse_lock(&lock_bytes) {
+    Err(e) => {
+      verdict = Verdict.PolicyError;
+      reason = 15;
+    }
+    Ok(lock) => {
+      match parse_allowlist(&allow_bytes) {
+        Err(e) => {
+          verdict = Verdict.PolicyError;
+          reason = 15;
+        }
+        Ok(allow) => {
+          match check_dependencies(&deps, &lock, &allow, &measured) {
+            Some(f) => {
+              verdict = Verdict.UnverifiedDependency;
+              reason = 50 + f.code;
+              failures.push(report_dependency(f.name.clone(), f.code));
+            }
+            None => {}
+          }
+        }
+      }
+    }
+  }
+  let action = match verdict {
+    Verdict.Verified => "pass",
+    _ => "block",
+  };
+  let r = report_input("check-deps", None, failures, "", "enforce", reason, verdict_code(&verdict), verdict_name(&verdict), action, None, false);
+  emit(&report_json(&r), &report_path)?;
+  return Ok(match verdict {
+    Verdict.Verified => 0,
+    _ => 1,
+  });
+}
+
+fn cmd_check_deps(a: &Args) -> Int
+  intent "check-deps を実行し、終了コードを返す"
+  requires none
+  ensures none
+  effects console, fs
+{
+  let r = check_deps_inner(&a);
+  match r {
+    Ok(code) => {
+      return code;
+    }
+    Err(m) => {
+      console.err(&join3(&"forge-attest: ", &m, &""));
+      return 2;
+    }
+  }
+}
+
+// ---- 入口 ----
+
+pub fn run(argv: &List<String>) -> Int
+  intent "コマンドを実行し、終了コード（0・1・2）を返す"
+  requires none
+  ensures result >= 0 && result <= 2
+  effects clock, console, fs
+{
+  let time = "time-lower,time-upper,clock-error";
+  let parsed = match argv.get(0).map(|v| v.clone()).unwrap_or("") {
+    "sign" => parse_args(&argv, &join3(&"key,trust-bundle,revocations,artifact,out,kind,version,built-at,source-repo,source-commit,name,", &time, &""), &"dep"),
+    "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,report,", &time, &""), &"measured"),
+    "check-deps" => parse_args(&argv, &"lock,allowlist,attest,report", &"dep,measured"),
+    _ => Err(1),
+  };
+  match parsed {
+    Err(c) => {
+      console.err(&join3(&"forge-attest: ", &usage(), &""));
+      return 2;
+    }
+    Ok(a) => {
+      return dispatch(&a);
+    }
+  }
+}
+
+fn dispatch(a: &Args) -> Int
+  intent "読んだ引数のコマンドを実行する"
+  requires none
+  ensures result >= 0 && result <= 2
+  effects clock, console, fs
+{
+  return match a.command == "sign" {
+    true => cmd_sign(&a),
+    false => match a.command == "verify" {
+      true => cmd_verify(&a),
+      false => cmd_check_deps(&a),
+    },
+  };
+}
+
+pub fn main() -> Int
+  intent "入口（--raw-argv）。引数を読んで実行し、終了コードで終わる"
+  requires none
+  ensures none
+  effects clock, console, env, fs, process
+{
+  let code = run(&env.args());
+  process.exit(code);
+  return code;
+}

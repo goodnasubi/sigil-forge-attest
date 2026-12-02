@@ -1,0 +1,173 @@
+// コマンドラインの引数の読み取り（段 2 の CLI）。入出力を持たない純粋な部品。
+//
+// 形: `<コマンド> --名前 値 --名前 値 …`。どの旗も値を 1 つ取る。許される旗は、コマンドごとに呼び出し側が渡す。
+// 同じ旗の繰り返しは、`multi` に挙げたもの（`dep`・`measured`）だけ許す。未知の旗・値の欠落・`--` で始まらない位置引数は拒否する。
+
+module forge.args
+  targets server
+  trust none
+
+pub struct Args {
+  command: String,
+  names: List<String>,
+  values: List<String>,
+}
+
+// エラーの番号: 1 コマンドがない 2 旗でない引数 3 未知の旗 4 値がない 5 旗の重複。
+pub fn split_on(s: &String, sep: Int) -> List<String>
+  intent "文字列を 1 バイトの区切りで分ける（空の欄も保つ）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut out = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == sep {
+      out.push(cur.to_string_utf8().unwrap_or(""));
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  out.push(cur.to_string_utf8().unwrap_or(""));
+  return out;
+}
+
+fn has_name(list: &List<String>, name: &String) -> Bool
+  intent "一覧に名前があるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < list.len() {
+    match list.get(i) {
+      Some(x) => {
+        if x == name {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn flag_name(arg: &String) -> Option<String>
+  intent "`--名前` の名前（`--` で始まらない、または名前が空なら None）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = arg.as_bytes();
+  if b.byte_len() < 3 || b.get(0).unwrap_or(0) != 45 || b.get(1).unwrap_or(0) != 45 {
+    return None;
+  }
+  return b.slice(2, b.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().ok();
+}
+
+// `single` は 1 回だけ、`multi` は繰り返せる旗の名前（コンマ区切り）。
+pub fn parse_args(argv: &List<String>, single: &String, multi: &String) -> Result<Args, Int>
+  intent "コマンドと `--名前 値` の組を読む（未知の旗・値の欠落・旗の重複は拒否）"
+  requires none
+  ensures none
+  effects none
+{
+  let command = argv.get(0).map(|v| v.clone()).ok_or(1)?;
+  let singles = split_on(&single, 44);
+  let multis = split_on(&multi, 44);
+  let mut names = List.new();
+  let mut values = List.new();
+  let mut i = 1;
+  while i < argv.len() {
+    let arg = argv.get(i).map(|v| v.clone()).unwrap_or("");
+    let name = flag_name(&arg).ok_or(2)?;
+    let is_multi = has_name(&multis, &name);
+    if !is_multi && !has_name(&singles, &name) {
+      return Err(3);
+    }
+    if i + 1 >= argv.len() {
+      return Err(4);
+    }
+    if !is_multi && has_name(&names, &name) {
+      return Err(5);
+    }
+    names.push(name);
+    values.push(argv.get(i + 1).map(|v| v.clone()).unwrap_or(""));
+    i = i + 2;
+  }
+  return Ok(Args { command: command, names: names, values: values });
+}
+
+pub fn opt(a: &Args, name: &String) -> Option<String>
+  intent "旗の値（最初のもの）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < a.names.len() {
+    match a.names.get(i) {
+      Some(n) => {
+        if n == name {
+          return a.values.get(i).map(|v| v.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn all(a: &Args, name: &String) -> List<String>
+  intent "繰り返せる旗の値（出てきた順）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < a.names.len() {
+    match a.names.get(i) {
+      Some(n) => {
+        if n == name {
+          out.push(a.values.get(i).map(|v| v.clone()).unwrap_or(""));
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+// 非負の 10 進の整数（先頭の + や空白は不可）。読めなければ None。
+pub fn parse_nat(s: &String) -> Option<Int>
+  intent "非負の 10 進の整数を読む（桁は 15 桁まで）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() == 0 || b.byte_len() > 15 {
+    return None;
+  }
+  let mut v = 0;
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 48 || c > 57 {
+      return None;
+    }
+    v = v * 10 + (c - 48);
+    i = i + 1;
+  }
+  return Some(v);
+}

@@ -1,0 +1,166 @@
+// 段 2 の試験の入口（鍵の読み取りと成果物のチャンク SHA-256）。ファイルは、試験の駆動役（tools/cli_e2e.py）が作った一時ディレクトリに置く。
+// 期待値は Python が独立に決める（hashlib・cryptography・os.chmod・os.symlink）。ここは、forge.store の結果を文字列にして返すだけ。
+
+module forgetest.storetest
+  targets server
+  trust none
+
+use forge.args.split_on;
+use forge.sign.key_id_of;
+use forge.store.load_private_key;
+use forge.store.sha256_file_chunked;
+
+fn join_dir(dir: &String, name: &String) -> String
+  intent "ディレクトリとファイル名を / でつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = dir.as_bytes();
+  b.push(47);
+  b.extend(&name.as_bytes());
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn append(out: &mut Bytes, text: &String, first: Bool)
+  intent "結果の文字列に、コンマ区切りで追記する"
+  requires none
+  ensures none
+  effects none
+{
+  if !first {
+    out.push(44);
+  }
+  out.extend(&text.as_bytes());
+}
+
+fn key_result(path: &String) -> String
+  intent "鍵を読んだ結果（成功は ok:key_id、失敗は err:番号。鍵の中身は出さない）"
+  requires none
+  ensures none
+  effects fs
+{
+  return match load_private_key(&path) {
+    Ok(k) => join_text(&"ok:", &key_id_of(&ecdsa_p256_public_key(&k).to_bytes())),
+    Err(c) => join_text(&"err:", &number_text(c)),
+  };
+}
+
+fn join_text(a: &String, b: &String) -> String
+  intent "文字列を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = a.as_bytes();
+  out.extend(&b.as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn number_text(n: Int) -> String
+  intent "0〜99 の 10 進"
+  requires n >= 0 && n < 100
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  if n >= 10 {
+    b.push(48 + n / 10);
+  }
+  b.push(48 + n % 10);
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn size_text(n: Int) -> String
+  intent "非負の 10 進"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  if n == 0 {
+    return "0";
+  }
+  let mut digits = Bytes.new();
+  let mut v = n;
+  while v > 0 {
+    digits.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut b = Bytes.new();
+  let mut i = digits.byte_len();
+  while i > 0 {
+    i = i - 1;
+    b.push(digits.get(i).unwrap_or(48));
+  }
+  return b.to_string_utf8().unwrap_or("");
+}
+
+fn hash_pair(p: (String, Int)) -> String
+  intent "（hex, バイト数）の組を hex:バイト数 にする"
+  requires none
+  ensures none
+  effects none
+{
+  let (h, n) = p;
+  return hash_text(&h, n);
+}
+
+fn hash_result(path: &String, chunk: Int) -> String
+  intent "ハッシュを求めた結果（成功は hex:バイト数、失敗は err:番号）"
+  requires chunk > 0
+  ensures none
+  effects fs
+{
+  return match sha256_file_chunked(&path, chunk) {
+    Ok(p) => hash_pair(p),
+    Err(c) => join_text(&"err:", &number_text(c)),
+  };
+}
+
+fn hash_text(h: &String, n: Int) -> String
+  intent "hex とバイト数を hex:バイト数 にする"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  return join_text(&h, &join_text(&":", &size_text(n)));
+}
+
+// 名前（コンマ区切り）の鍵ファイルを、それぞれ読む。結果は `名前=ok:key_id,名前=err:番号,…`。
+pub fn key_codes(dir: String, names: String) -> String
+  intent "dir の中の各鍵ファイルを load_private_key で読み、結果を 1 つの文字列にする"
+  requires none
+  ensures none
+  effects fs
+{
+  let items = split_on(&names, 44);
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < items.len() {
+    let name = items.get(i).map(|v| v.clone()).unwrap_or("");
+    let line = join_text(&name, &join_text(&"=", &key_result(&join_dir(&dir, &name))));
+    append(&mut out, &line, i == 0);
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
+
+// 名前（コンマ区切り）の成果物の SHA-256 を、chunk バイトずつ読んで求める。結果は `名前=hex:バイト数,名前=err:番号,…`。
+pub fn hash_codes(dir: String, names: String, chunk: Int) -> String
+  intent "dir の中の各ファイルの SHA-256 を、chunk バイトずつ読んで求め、結果を 1 つの文字列にする"
+  requires chunk > 0
+  ensures none
+  effects fs
+{
+  let items = split_on(&names, 44);
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < items.len() {
+    let name = items.get(i).map(|v| v.clone()).unwrap_or("");
+    let path = join_dir(&dir, &name);
+    let r = hash_result(&path, chunk);
+    append(&mut out, &join_text(&name, &join_text(&"=", &r)), i == 0);
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("");
+}

@@ -5,8 +5,9 @@
 #   3. 整形（sigil fmt --check）・検査（sigil check）。
 #   4. 固定ベクタが、Python の独立した生成器（tools/gen_vectors.py）の出力と一致すること。
 #   5. 段 1 の試験（sigil/forgetest/coretest.sigil）を、評価器とネイティブ出力（Linux x86-64 で cc がある場合）の両方で実行し、どちらも 0（全部通った）であること。
-#   6. 変異試験: 実装を意図的に壊したとき、試験が落ちること（試験の検出力の確認。tools/mutation_check.py）。
-# 使い方: scripts/check.sh   （環境変数: SIGIL_BIN, SIGIL_SRC, CHECK_NATIVE=0 でネイティブを省く, CHECK_MUTATION=0 で変異試験を省く, CHECK_EVAL=0 で評価器の実行を省く）
+#   6. 段 2 の実行試験（tools/cli_e2e.py）: 鍵保管・チャンク SHA-256・CLI を、評価器とネイティブ出力で通し、結果が一致すること。
+#   7. 変異試験: 実装を意図的に壊したとき、試験が落ちること（試験の検出力の確認。tools/mutation_check.py）。
+# 使い方: scripts/check.sh   （環境変数: SIGIL_BIN, SIGIL_SRC, CHECK_NATIVE=0 でネイティブを省く, CHECK_MUTATION=0 で変異試験を省く, CHECK_E2E=0 で段 2 の実行試験を省く, CHECK_EVAL=0 で評価器の実行を省く）
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -76,7 +77,15 @@ else
   echo "note: ネイティブ出力の試験は省略した（Linux x86-64 と cc が要る）" >&2
 fi
 
-# 6. 変異試験
+# 6. 段 2 の実行試験（鍵保管・チャンク SHA-256・CLI。ネイティブは Linux x86-64 で cc があるとき）
+if [[ "${CHECK_E2E:-1}" == "1" ]]; then
+  E2E_ARGS=()
+  [[ "$NATIVE" == "1" ]] || E2E_ARGS+=(--no-native)
+  python3 tools/cli_e2e.py "$SIGIL" "${E2E_ARGS[@]}" > "$TMP/e2e.log" 2>&1 || { cat "$TMP/e2e.log" >&2; fail "段 2 の実行試験"; }
+  tail -n 1 "$TMP/e2e.log" | sed 's/^/ok: /'
+fi
+
+# 7. 変異試験
 if [[ "${CHECK_MUTATION:-1}" == "1" ]]; then
   python3 tools/mutation_check.py "$SIGIL" > "$TMP/mut.log" 2>&1 || { cat "$TMP/mut.log" >&2; fail "変異試験（壊した実装で試験が落ちない）"; }
   tail -n 1 "$TMP/mut.log" | sed 's/^/ok: /'
