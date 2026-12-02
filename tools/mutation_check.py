@@ -68,6 +68,7 @@ MUTATIONS = [
     ("forge/verify.sigil", "Verdict.PolicyError, 13,", "Verdict.PolicyError, 99,", "時刻がなければ成功させない（PolicyError 13）"),
     ("forge/verify.sigil", "ok_or(fail(Verdict.InvalidSignature, 30,", "ok_or(fail(Verdict.InvalidSignature, 99,", "信頼束にない鍵は拒否する"),
     ("forge/verify.sigil", "ok_or(fail(Verdict.Unsigned, 0, \"\", \"\"))?;", "ok_or(fail(Verdict.PolicyError, 0, \"\", \"\"))?;", "証明がなければ Unsigned"),
+    ("forge/verify.sigil", "  // 2. 信頼束・時刻・失効一覧（", "  if envelope.is_none() {\n    return Err(fail(Verdict.Unsigned, 0, \"\", \"\"));\n  }\n  // 2. 信頼束・時刻・失効一覧（", "証明がなくても、信頼束・時刻・失効一覧の検証を先に行う（fail-closed）"),
 ]
 
 

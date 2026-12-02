@@ -2,8 +2,8 @@
 //
 // 判定の順序（先に見つかった、より重い問題を結果にする）:
 //   1. ポリシーを読む（なければ enforce。不正なら PolicyError）。
-//   2. 証明がなければ Unsigned。
-//   3. 信頼束を読む（不正なら PolicyError）。時刻の区間がなければ（取得できない・未同期）PolicyError。失効一覧を検証する（読めない・署名不正なら PolicyError。検証器全体が fail-closed）。
+//   2. 信頼束を読む（不正なら PolicyError）。時刻の区間がなければ（取得できない・未同期）PolicyError。失効一覧を検証する（読めない・署名不正なら PolicyError。検証器全体が fail-closed。証明の有無にかかわらず先に行う）。
+//   3. 証明がなければ Unsigned。
 //   4. 証明を厳格に読む（上限超過・版・方式・スキーマ・値の形式の不正は InvalidSignature）。
 //   5. key_id が失効一覧にあれば RevokedKey（作成時刻にかかわらず全件拒否）。
 //   6. 信頼束に key_id がなければ InvalidSignature。署名が合わなければ InvalidSignature（ドメイン分離つきの対象バイト列）。
@@ -123,17 +123,17 @@ fn policy_of(policy_file: &Option<Bytes>) -> Result<Policy, Fail>
 
 // 本体。Ok も Err も「判定」を表す（Ok は Verified、Err は最初に見つかった問題）。? で早期に抜ける。
 fn run(envelope: &Option<Bytes>, actual_sha256: &String, trust_bundle: &Bytes, revocations: &Bytes, time: &Option<TimeInterval>, dep_lock: &Bytes, dep_allowlist: &Bytes, measured: &List<MeasuredDep>) -> Result<Fail, Fail>
-  intent "証明の検証の本体（信頼束・時刻・失効一覧・署名・ダイジェスト・用途・期限・依存の順）"
+  intent "証明の検証の本体（信頼束・時刻・失効一覧・証明の有無・署名・ダイジェスト・用途・期限・依存の順）"
   requires none
   ensures none
   effects none
 {
-  // 2. 証明がない。
-  let env_bytes = envelope.clone().ok_or(fail(Verdict.Unsigned, 0, "", ""))?;
-  // 3. 信頼束・時刻・失効一覧。
+  // 2. 信頼束・時刻・失効一覧（証明の有無にかかわらず先に検証する。壊れていれば全体が fail-closed）。
   let bundle = parse_trust_bundle(&trust_bundle).map_err(|e| fail(Verdict.PolicyError, 12, "", ""))?;
   let iv = time_of(&time).ok_or(fail(Verdict.PolicyError, 13, "", ""))?;
   let revs = parse_revocations(&revocations, &bundle, &iv).map_err(|e| fail(Verdict.PolicyError, 14, "", ""))?;
+  // 3. 証明がない。
+  let env_bytes = envelope.clone().ok_or(fail(Verdict.Unsigned, 0, "", ""))?;
   // 4. 証明の解析。
   let env = parse_envelope(&env_bytes).map_err(|e| fail(Verdict.InvalidSignature, 20 + envelope_error_code(&e), "", ""))?;
   let kid = env.key_id.clone();
