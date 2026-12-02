@@ -1,0 +1,437 @@
+// 依存の完全性と出所の照合（ADR 0076 決定 4.1 の 1・2 層）。入出力を持たない純粋な部品。
+//
+// 依存ロック表（`dep-lock.json`）: {"version":"v1","entries":[{"name","sha256"}]}（512 KiB・1,024 件まで）。
+// 許可表（`dep-allowlist.json`）: {"version":"v1","entries":[{"name","source_prefix","pins":["…"]}]}（512 KiB・1,024 件まで。pins は 1〜64 個）。
+//   許可: 依存名が一致し、取得元が `source_prefix` と一致するか `source_prefix/` で始まり、ピン留め（コミット SHA またはリリース版）が pins のどれかと一致すること。
+// 照合: 証明に載った依存 1 件ごとに、(1) 許可表、(2) ロック表のハッシュ（証明の sha256 と完全一致）、(3) 実測のハッシュ（証明の sha256 と完全一致）を調べる。
+//   さらに、ロック表にあって証明にない依存（宣言漏れ）も拒否する。
+// 署名付きの依存（第 3 層）は、依存側の `*.attest.json` を、成果物と同じ検証（forge.verify）で確かめる。
+
+module forge.deps
+  targets server
+  trust none
+
+use forge.codec.is_ident;
+use forge.codec.is_lower_hex;
+use forge.envelope.Dependency;
+use forge.envelope.EnvelopeError;
+use forge.envelope.array_items;
+use forge.envelope.child;
+use forge.envelope.keys_exactly;
+use forge.envelope.object_fields;
+use forge.envelope.parse_json;
+use forge.envelope.str_field;
+use forge.envelope.string_at;
+
+pub fn max_table_bytes() -> Int
+  intent "ロック表・許可表の入力サイズの上限（512 KiB）"
+  requires none
+  ensures result == 524288
+  effects none
+{
+  return 524288;
+}
+
+pub fn max_table_entries() -> Int
+  intent "ロック表・許可表の項目の数の上限（1,024）"
+  requires none
+  ensures result == 1024
+  effects none
+{
+  return 1024;
+}
+
+pub struct LockEntry {
+  name: String,
+  sha256: String,
+}
+
+pub struct LockTable {
+  entries: List<LockEntry>,
+}
+
+pub struct AllowEntry {
+  name: String,
+  source_prefix: String,
+  pins: List<String>,
+}
+
+pub struct Allowlist {
+  entries: List<AllowEntry>,
+}
+
+// 実測した依存（取得・展開した物の SHA-256 を、呼び出し側が求めて渡す）。
+pub struct MeasuredDep {
+  name: String,
+  sha256: String,
+}
+
+pub fn measured_dep(name: String, sha256: String) -> MeasuredDep
+  intent "実測した依存（名前と SHA-256）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return MeasuredDep { name: name, sha256: sha256 };
+}
+
+pub fn empty_lock() -> LockTable
+  intent "空のロック表"
+  requires none
+  ensures none
+  effects none
+{
+  return LockTable { entries: List.new() };
+}
+
+pub fn empty_allowlist() -> Allowlist
+  intent "空の許可表（どの依存も許可しない）"
+  requires none
+  ensures none
+  effects none
+{
+  return Allowlist { entries: List.new() };
+}
+
+pub enum TableError {
+  // 入力が上限を超える（512 KiB・1,024 件）。
+  TooLarge,
+  // JSON・スキーマ・値の形式が不正、または名前の重複。
+  Malformed,
+}
+
+pub fn table_error_code(e: &TableError) -> Int
+  intent "表の読み取りの失敗の番号（1 上限超過・2 不正）"
+  requires none
+  ensures 1 <= result && result <= 2
+  effects none
+{
+  return match e {
+    TableError.TooLarge => 1,
+    TableError.Malformed => 2,
+  };
+}
+
+fn map_env(e: EnvelopeError) -> TableError
+  intent "JSON の読み取りの失敗を、表の失敗にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EnvelopeError.TooLarge => TableError.TooLarge,
+    _ => TableError.Malformed,
+  };
+}
+
+fn sha_ok(s: &String) -> Bool
+  intent "小文字 hex 64 文字か"
+  requires none
+  ensures none
+  effects none
+{
+  return s.byte_len() == 64 && is_lower_hex(&s);
+}
+
+pub fn parse_lock(data: &Bytes) -> Result<LockTable, TableError>
+  intent "依存ロック表を厳格に読む（上限・スキーマ・名前の重複なし）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_table_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TableError.Malformed)?;
+  if !keys_exactly(&f, &"version,entries") {
+    return Err(TableError.Malformed);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(TableError.Malformed)?;
+  if version != "v1" {
+    return Err(TableError.Malformed);
+  }
+  let idx = child(&f, &"entries").ok_or(TableError.Malformed)?;
+  let items = array_items(&v, idx).ok_or(TableError.Malformed)?;
+  if items.len() > max_table_entries() {
+    return Err(TableError.TooLarge);
+  }
+  let mut out: List<LockEntry> = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let ef = object_fields(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1)).ok_or(TableError.Malformed)?;
+    if !keys_exactly(&ef, &"name,sha256") {
+      return Err(TableError.Malformed);
+    }
+    let name = str_field(&v, &ef, &"name").ok_or(TableError.Malformed)?;
+    let sha = str_field(&v, &ef, &"sha256").ok_or(TableError.Malformed)?;
+    if !is_ident(&name, 256) || !sha_ok(&sha) {
+      return Err(TableError.Malformed);
+    }
+    let mut j = 0;
+    while j < out.len() {
+      match out.get(j) {
+        Some(prev) => {
+          if prev.name == name {
+            return Err(TableError.Malformed);
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    out.push(LockEntry { name: name, sha256: sha });
+    i = i + 1;
+  }
+  return Ok(LockTable { entries: out });
+}
+
+fn pins_of(v: &JsonValue, idx: Int) -> Result<List<String>, TableError>
+  intent "pins の配列（1〜64 個の識別子）を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array_items(&v, idx).ok_or(TableError.Malformed)?;
+  if items.len() < 1 || items.len() > 64 {
+    return Err(TableError.Malformed);
+  }
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let s = string_at(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1)).ok_or(TableError.Malformed)?;
+    if !is_ident(&s, 128) {
+      return Err(TableError.Malformed);
+    }
+    out.push(s);
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+pub fn parse_allowlist(data: &Bytes) -> Result<Allowlist, TableError>
+  intent "許可表を厳格に読む（上限・スキーマ・名前の重複なし）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_table_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TableError.Malformed)?;
+  if !keys_exactly(&f, &"version,entries") {
+    return Err(TableError.Malformed);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(TableError.Malformed)?;
+  if version != "v1" {
+    return Err(TableError.Malformed);
+  }
+  let idx = child(&f, &"entries").ok_or(TableError.Malformed)?;
+  let items = array_items(&v, idx).ok_or(TableError.Malformed)?;
+  if items.len() > max_table_entries() {
+    return Err(TableError.TooLarge);
+  }
+  let mut out: List<AllowEntry> = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let ef = object_fields(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1)).ok_or(TableError.Malformed)?;
+    if !keys_exactly(&ef, &"name,source_prefix,pins") {
+      return Err(TableError.Malformed);
+    }
+    let name = str_field(&v, &ef, &"name").ok_or(TableError.Malformed)?;
+    let prefix = str_field(&v, &ef, &"source_prefix").ok_or(TableError.Malformed)?;
+    let pins_idx = child(&ef, &"pins").ok_or(TableError.Malformed)?;
+    let pins = pins_of(&v, pins_idx)?;
+    if !is_ident(&name, 256) || !is_ident(&prefix, 256) {
+      return Err(TableError.Malformed);
+    }
+    let mut j = 0;
+    while j < out.len() {
+      match out.get(j) {
+        Some(prev) => {
+          if prev.name == name {
+            return Err(TableError.Malformed);
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    out.push(AllowEntry { name: name, source_prefix: prefix, pins: pins });
+    i = i + 1;
+  }
+  return Ok(Allowlist { entries: out });
+}
+
+// 取得元が接頭辞に一致するか（そのもの、または `接頭辞/` で始まる。`org` は `org-evil/x` に一致しない）。
+pub fn source_matches(source: &String, prefix: &String) -> Bool
+  intent "取得元が許可された接頭辞（組織／リポジトリ）の範囲内か（パスの区切りで比べる）"
+  requires none
+  ensures none
+  effects none
+{
+  let s = source.as_bytes();
+  let p = prefix.as_bytes();
+  if s.byte_len() < p.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < p.byte_len() {
+    if s.get(i).unwrap_or(0) != p.get(i).unwrap_or(1) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return s.byte_len() == p.byte_len() || s.get(p.byte_len()).unwrap_or(0) == 47;
+}
+
+pub fn is_allowed(a: &Allowlist, d: &Dependency) -> Bool
+  intent "依存が許可表の項目（名前・取得元・ピン留め）に一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < a.entries.len() {
+    match a.entries.get(i) {
+      Some(e) => {
+        if e.name == d.name && source_matches(&d.source, &e.source_prefix) {
+          let mut k = 0;
+          while k < e.pins.len() {
+            match e.pins.get(k) {
+              Some(pin) => {
+                if pin == d.pin {
+                  return true;
+                }
+              }
+              None => {}
+            }
+            k = k + 1;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+// 失敗の種類: 1 許可表にない（名前・取得元・ピン留めのどれかが合わない）、2 ロック表にない、3 ロック表のハッシュと証明のハッシュが違う、
+// 4 実測がない・実測のハッシュと証明のハッシュが違う、5 ロック表にあるが証明にない（宣言漏れ）。
+pub struct DepFailure {
+  code: Int,
+  name: String,
+}
+
+fn lock_sha(l: &LockTable, name: &String) -> Option<String>
+  intent "ロック表の name のハッシュ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < l.entries.len() {
+    match l.entries.get(i) {
+      Some(e) => {
+        if e.name == name.clone() {
+          return Some(e.sha256.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn measured_sha(m: &List<MeasuredDep>, name: &String) -> Option<String>
+  intent "実測した依存の name のハッシュ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < m.len() {
+    match m.get(i) {
+      Some(e) => {
+        if e.name == name.clone() {
+          return Some(e.sha256.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn declared(deps: &List<Dependency>, name: &String) -> Bool
+  intent "証明に name の依存があるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < deps.len() {
+    match deps.get(i) {
+      Some(d) => {
+        if d.name == name.clone() {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+// 依存の照合。None なら全件が適合、Some なら最初に見つかった失敗。
+pub fn check_dependencies(deps: &List<Dependency>, lock: &LockTable, allow: &Allowlist, measured: &List<MeasuredDep>) -> Option<DepFailure>
+  intent "証明の依存を、許可表・ロック表・実測のハッシュと照合する（最初の失敗を返す）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < deps.len() {
+    match deps.get(i) {
+      Some(d) => {
+        if !is_allowed(&allow, &d) {
+          return Some(DepFailure { code: 1, name: d.name.clone() });
+        }
+        match lock_sha(&lock, &d.name) {
+          None => {
+            return Some(DepFailure { code: 2, name: d.name.clone() });
+          }
+          Some(h) => {
+            if h != d.sha256 {
+              return Some(DepFailure { code: 3, name: d.name.clone() });
+            }
+          }
+        }
+        match measured_sha(&measured, &d.name) {
+          None => {
+            return Some(DepFailure { code: 4, name: d.name.clone() });
+          }
+          Some(h) => {
+            if h != d.sha256 {
+              return Some(DepFailure { code: 4, name: d.name.clone() });
+            }
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let mut k = 0;
+  while k < lock.entries.len() {
+    match lock.entries.get(k) {
+      Some(e) => {
+        if !declared(&deps, &e.name) {
+          return Some(DepFailure { code: 5, name: e.name.clone() });
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  return None;
+}

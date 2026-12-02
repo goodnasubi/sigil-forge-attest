@@ -1,0 +1,91 @@
+// 試験の補助（文字列の分割・整数・文書の hex）。
+
+module forgetest.support
+  targets server
+  trust none
+
+use forge.codec.hex_decode;
+use forgetest.vectors.doc;
+
+pub fn split(s: &String, sep: Int) -> List<String>
+  intent "文字列を 1 バイトの区切りで分ける（空の欄も保つ）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut out = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == sep {
+      out.push(cur.to_string_utf8().unwrap_or(""));
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  out.push(cur.to_string_utf8().unwrap_or(""));
+  return out;
+}
+
+pub fn field(row: &List<String>, n: Int) -> String
+  intent "行の n 番目の欄（なければ空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(n) {
+    Some(s) => s.clone(),
+    None => "",
+  };
+}
+
+// 非負の 10 進の整数。`-` や空や数字以外は -1。
+pub fn nat_of(s: &String) -> Int
+  intent "非負の 10 進の整数を読む（読めなければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() == 0 {
+    return 0 - 1;
+  }
+  let mut v = 0;
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 48 || c > 57 {
+      return 0 - 1;
+    }
+    v = v * 10 + (c - 48);
+    i = i + 1;
+  }
+  return v;
+}
+
+// 文書 id（`-` は None）の Bytes。
+pub fn doc_bytes(id: &String) -> Option<Bytes>
+  intent "文書の id から Bytes を取り出す（`-` は None）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = nat_of(&id);
+  if n < 0 {
+    return None;
+  }
+  return hex_decode(&doc(n));
+}
+
+pub fn hex_bytes(s: String) -> Bytes
+  intent "hex を Bytes にする（不正なら空）"
+  requires none
+  ensures none
+  effects none
+{
+  return hex_decode(&s).unwrap_or(Bytes.new());
+}

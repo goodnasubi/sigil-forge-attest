@@ -1,0 +1,54 @@
+// ECDSA P-256 + SHA-256 の署名・検証（ADR 0076 決定 2.1、ADR 0064）。入出力を持たない純粋な部品。
+// `std.crypto` の署名（RFC 6979 の決定的な nonce）・検証（厳格な DER）と SHA-256 を、そのまま使う。新しい暗号の部品は足さない。
+
+module forge.sign
+  targets server
+  trust none
+
+use forge.codec.hex_decode;
+use forge.codec.hex_encode;
+
+// 署名公開鍵（非圧縮 65 バイト）の SHA-256 の先頭 16 バイトの小文字 hex（32 文字）。
+pub fn key_id_of(public_key: &Bytes) -> String
+  intent "非圧縮の公開鍵から key_id（SHA-256 の先頭 16 バイトの hex）を求める"
+  requires none
+  ensures none
+  effects none
+{
+  let digest = sha256(&public_key);
+  let head = digest.slice(0, 16).unwrap_or(Bytes.new());
+  return hex_encode(&head);
+}
+
+// 署名する。成功したら DER の署名の小文字 hex。
+pub fn sign_message(private_key: &EcdsaP256PrivateKey, message: &Bytes) -> Result<String, Int>
+  intent "メッセージに ECDSA P-256 + SHA-256 で署名し、DER の署名を小文字 hex で返す"
+  requires none
+  ensures none
+  effects none
+{
+  let sig = ecdsa_p256_sign(&private_key, &message).map_err(|e| 1)?;
+  return Ok(hex_encode(&sig.to_der()));
+}
+
+// 検証する。公開鍵（非圧縮 65 バイト）が曲線上にない・署名が厳格な DER でない・署名が合わないときは false。
+pub fn verify_message(public_key: &Bytes, message: &Bytes, signature_hex: &String) -> Bool
+  intent "署名（DER の小文字 hex）を検証する（鍵・署名の形式が不正なら false）"
+  requires none
+  ensures none
+  effects none
+{
+  return verify_inner(&public_key, &message, &signature_hex).unwrap_or(false);
+}
+
+fn verify_inner(public_key: &Bytes, message: &Bytes, signature_hex: &String) -> Option<Bool>
+  intent "検証の本体（形式の不正は None）"
+  requires none
+  ensures none
+  effects none
+{
+  let der = hex_decode(&signature_hex)?;
+  let pk = EcdsaP256PublicKey.from_bytes(&public_key).ok()?;
+  let sig = EcdsaP256Signature.from_der(&der).ok()?;
+  return Some(ecdsa_p256_verify(&pk, &message, &sig));
+}

@@ -1,0 +1,774 @@
+// 段 1（純粋な核。ADR 0076 決定 7）の試験。独立に（Python で）計算した固定ベクタ（forgetest.vectors）を、Sigil の実装に当てる。
+// `run` は 0 か、最初に落ちた番号（グループ × 10000 + 項目）を返す。
+// グループ: 1 暦と文字列・2 正規化と署名（RFC 6979 の一致）・3 検証の場面・4 7 分類と動作の網羅・5 判定表（決定 3.1）・
+//          6 上限（証明 256 KiB・信頼束/失効一覧/表 512 KiB・依存 1,024 件ほか）・7 ポリシー・8 鍵と時刻の区間・取得元の接頭辞。
+
+module forgetest.coretest
+  targets server
+  trust none
+
+use forge.codec.dec;
+use forge.codec.hex_decode;
+use forge.codec.hex_encode;
+use forge.codec.is_ident;
+use forge.codec.is_lower_hex;
+use forge.codec.lit;
+use forge.codec.parse_rfc3339_utc;
+use forge.deps.measured_dep;
+use forge.deps.parse_allowlist;
+use forge.deps.parse_lock;
+use forge.deps.source_matches;
+use forge.deps.table_error_code;
+use forge.envelope.canonical_envelope;
+use forge.envelope.canonical_payload;
+use forge.envelope.envelope_error_code;
+use forge.envelope.parse_envelope;
+use forge.envelope.signing_input;
+use forge.keys.active_keys;
+use forge.keys.canonical_revocations;
+use forge.keys.find_key;
+use forge.keys.parse_revocations;
+use forge.keys.parse_trust_bundle;
+use forge.keys.time_interval;
+use forge.keys.trust_error_code;
+use forge.keys.within;
+use forge.policy.Mode;
+use forge.policy.Verdict;
+use forge.policy.action_code;
+use forge.policy.decide;
+use forge.policy.effective_mode;
+use forge.policy.parse_policy;
+use forge.policy.verdict_code;
+use forge.policy.warn_policy;
+use forge.sign.key_id_of;
+use forge.sign.sign_message;
+use forge.sign.verify_message;
+use forge.verify.verify;
+use forgetest.support.doc_bytes;
+use forgetest.support.field;
+use forgetest.support.hex_bytes;
+use forgetest.support.nat_of;
+use forgetest.support.split;
+use forgetest.vectors.case_count;
+use forgetest.vectors.case_line;
+use forgetest.vectors.case_name;
+use forgetest.vectors.date_count;
+use forgetest.vectors.date_row;
+use forgetest.vectors.misc;
+
+fn code_of(r: Result<Int, Int>) -> Int
+  intent "試験の結果（Ok は 0、Err は落ちた番号）を番号にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(v) => v,
+    Err(c) => c,
+  };
+}
+
+pub fn group1() -> Int
+  intent "暦（UTC の RFC 3339）と識別子の文字の検査"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < date_count() {
+    let row = split(&date_row(i), 124);
+    let text = field(&row, 0);
+    let got = match parse_rfc3339_utc(&text) {
+      Some(v) => v,
+      None => 0 - 1,
+    };
+    // 期待の Unix 秒（-1 は読めない）。nat_of は負を返さないので、"-1" は別に見る。
+    let expect = match field(&row, 1) == "-1" {
+      true => 0 - 1,
+      false => nat_of(&field(&row, 1)),
+    };
+    if got != expect {
+      return 10000 + i + 1;
+    }
+    i = i + 1;
+  }
+  if !is_ident(&"goodnasubi/sigil-hourglass-time@v1.2+x:y_z", 256) {
+    return 10101;
+  }
+  if is_ident(&"", 256) || is_ident(&"a b", 256) || is_ident(&"a\"b", 256) || is_ident(&"a\\b", 256) || is_ident(&"é", 256) || is_ident(&"abc", 2) {
+    return 10102;
+  }
+  if !is_ident(&"ab", 2) {
+    return 10103;
+  }
+  // hex は小文字だけ。`:`（0x3a）・`/`（0x2f）・`g`・大文字は、16 進の文字ではない。
+  if is_lower_hex(&"0:") || is_lower_hex(&"0/") || is_lower_hex(&"0g") || is_lower_hex(&"0A") || is_lower_hex(&"") || !is_lower_hex(&"09afaf") {
+    return 10104;
+  }
+  if hex_decode(&"0:").is_some() || hex_decode(&"A0").is_some() || hex_decode(&"abc").is_some() || hex_decode(&"zz").is_some() {
+    return 10105;
+  }
+  if hex_decode(&"00ff").is_none() || hex_decode(&"").is_none() {
+    return 10106;
+  }
+  return 0;
+}
+
+// 正規化・署名の対象・署名（RFC 6979）を、Python の独立した計算と照合する。
+fn group2_run() -> Result<Int, Int>
+  intent "正規化済みペイロード・署名の対象・決定的な署名・key_id・失効一覧の正規化が、独立計算と一致する"
+  requires none
+  ensures none
+  effects none
+{
+  let env_bytes = hex_bytes(misc(6));
+  let env = parse_envelope(&env_bytes).map_err(|e| 20001)?;
+  if hex_encode(&canonical_payload(&env.payload)) != misc(0) {
+    return Err(20002);
+  }
+  let input = signing_input(&env.payload);
+  if hex_encode(&input) != misc(1) {
+    return Err(20003);
+  }
+  if hex_encode(&canonical_envelope(&env)) != misc(6) {
+    return Err(20004);
+  }
+  let pub_bytes = hex_bytes(misc(3));
+  if key_id_of(&pub_bytes) != misc(4) {
+    return Err(20005);
+  }
+  // 署名は RFC 6979 の決定的な nonce なので、同じ鍵・同じメッセージなら Python の署名とバイト単位で一致する。
+  let key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(hex_bytes(misc(5)))).map_err(|e| 20006)?;
+  let sig = sign_message(&key, &input).map_err(|e| 20007)?;
+  if sig != misc(2) {
+    return Err(20008);
+  }
+  if !verify_message(&pub_bytes, &input, &misc(2)) {
+    return Err(20009);
+  }
+  // 1 バイトでも違うメッセージ・署名・鍵は、検証に通らない。
+  let mut other = input.clone();
+  other.push(0);
+  if verify_message(&pub_bytes, &other, &misc(2)) {
+    return Err(20010);
+  }
+  if verify_message(&pub_bytes, &input, &"00") || verify_message(&pub_bytes, &input, &"zz") || verify_message(&pub_bytes, &input, &"") {
+    return Err(20011);
+  }
+  if verify_message(&hex_bytes("04"), &input, &misc(2)) {
+    return Err(20012);
+  }
+  // 正規化は、ペイロードの項目順・空白に依存しない: パース前の整形（インデント）つきの文書でも、同じ正規化に落ちる。
+  match parse_envelope(&canonical_envelope(&env)) {
+    Ok(e2) => {
+      if hex_encode(&canonical_payload(&e2.payload)) != misc(0) {
+        return Err(20013);
+      }
+    }
+    Err(e) => {
+      return Err(20014);
+    }
+  }
+  // 失効一覧の正規化済みペイロード。
+  let idx = find_case("verified ci key (pretty-printed envelope)");
+  if idx < 0 {
+    return Err(20015);
+  }
+  let row = split(&case_line(idx), 124);
+  let bundle = parse_trust_bundle(&doc_bytes(&field(&row, 2)).unwrap_or(Bytes.new())).map_err(|e| 20016)?;
+  let iv = time_interval(nat_of(&field(&row, 4)), nat_of(&field(&row, 5))).ok_or(20017)?;
+  // 失効なし（空の一覧）は、正規化しても空のまま。
+  let empty = parse_revocations(&doc_bytes(&field(&row, 3)).unwrap_or(Bytes.new()), &bundle, &iv).map_err(|e| 20019)?;
+  if hex_encode(&canonical_revocations(&empty)) != hex_encode(&lit(&"{\"revocations\":[]}")) {
+    return Err(20018);
+  }
+  // 失効 2 件の一覧の正規化済みペイロード（キー順 key_id・reason・revoked_at）は、独立計算と一致する。
+  let idx1 = find_case("revoked key (removed from bundle)");
+  let row1 = split(&case_line(idx1), 124);
+  let r1 = parse_revocations(&doc_bytes(&field(&row1, 3)).unwrap_or(Bytes.new()), &bundle, &iv).map_err(|e| 20021)?;
+  if hex_encode(&canonical_revocations(&r1)) != misc(7) {
+    return Err(20020);
+  }
+  return Ok(0);
+}
+
+pub fn group2() -> Int
+  intent "試験のグループ（本体は group2_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return code_of(group2_run());
+}
+
+fn find_case(name: String) -> Int
+  intent "場面の名前から番号を探す（なければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < case_count() {
+    if case_name(i) == name {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn parse_measured(s: &String) -> List<MeasuredDep>
+  intent "実測の依存（`name:sha,name:sha`。`-` は空）を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  if s == "-" {
+    return out;
+  }
+  let items = split(&s, 44);
+  let mut i = 0;
+  while i < items.len() {
+    let pair = split(&field(&items, i), 58);
+    out.push(measured_dep(field(&pair, 0), field(&pair, 1)));
+    i = i + 1;
+  }
+  return out;
+}
+
+// 場面 i を検証し、結果を表と照合する。0 か、食い違った項目（1 分類・2 理由・3 動作・4 warn 期限切れの印）。
+fn run_case(i: Int) -> Int
+  intent "場面 i を検証して、期待の分類・理由・動作・warn 期限切れの印と照合する"
+  requires none
+  ensures none
+  effects none
+{
+  let row = split(&case_line(i), 124);
+  let env = doc_bytes(&field(&row, 0));
+  let actual = field(&row, 1);
+  let bundle = doc_bytes(&field(&row, 2)).unwrap_or(Bytes.new());
+  let revs = doc_bytes(&field(&row, 3)).unwrap_or(Bytes.new());
+  let time = match field(&row, 4) == "-" {
+    true => None,
+    false => time_interval(nat_of(&field(&row, 4)), nat_of(&field(&row, 5))),
+  };
+  let lock = doc_bytes(&field(&row, 6)).unwrap_or(Bytes.new());
+  let allow = doc_bytes(&field(&row, 7)).unwrap_or(Bytes.new());
+  let measured = parse_measured(&field(&row, 8));
+  let policy = doc_bytes(&field(&row, 9));
+  let o = verify(&env, &actual, &bundle, &revs, &time, &lock, &allow, &measured, &policy);
+  if verdict_code(&o.verdict) != nat_of(&field(&row, 10)) {
+    return 1;
+  }
+  if o.reason != nat_of(&field(&row, 11)) {
+    return 2;
+  }
+  if action_code(&o.action) != nat_of(&field(&row, 12)) {
+    return 3;
+  }
+  let want_expired = field(&row, 13) == "1";
+  if o.warn_expired != want_expired {
+    return 4;
+  }
+  return 0;
+}
+
+pub fn group3() -> Int
+  intent "検証の場面（正常・改ざん・署名・失効・期限・時刻・依存・ポリシー）を、固定ベクタの期待どおりに判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < case_count() {
+    let r = run_case(i);
+    if r != 0 {
+      return 30000 + (i + 1) * 10 + r;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 7 分類のすべて、3 つの動作のすべてが、場面から実際に出ること。
+pub fn group4() -> Int
+  intent "検証結果の 7 分類と 3 つの動作が、場面の結果として網羅される"
+  requires none
+  ensures none
+  effects none
+{
+  let mut seen_v = Bytes.new();
+  let mut seen_a = Bytes.new();
+  let mut k = 0;
+  while k < 8 {
+    seen_v.push(0);
+    k = k + 1;
+  }
+  let mut j = 0;
+  while j < 3 {
+    seen_a.push(0);
+    j = j + 1;
+  }
+  let mut i = 0;
+  while i < case_count() {
+    let row = split(&case_line(i), 124);
+    let want_v = nat_of(&field(&row, 10));
+    let want_a = nat_of(&field(&row, 12));
+    if want_v < 1 || want_v > 7 || want_a < 0 || want_a > 2 {
+      return 40001;
+    }
+    seen_v.set(want_v, 1);
+    seen_a.set(want_a, 1);
+    i = i + 1;
+  }
+  let mut v = 1;
+  while v <= 7 {
+    if seen_v.get(v).unwrap_or(0) != 1 {
+      return 40010 + v;
+    }
+    v = v + 1;
+  }
+  let mut a = 0;
+  while a <= 2 {
+    if seen_a.get(a).unwrap_or(0) != 1 {
+      return 40020 + a;
+    }
+    a = a + 1;
+  }
+  return 0;
+}
+
+fn verdict_of(n: Int) -> Verdict
+  intent "番号から検証結果の分類を作る（1〜7）"
+  requires 1 <= n && n <= 7
+  ensures none
+  effects none
+{
+  return match n {
+    1 => Verdict.Verified,
+    2 => Verdict.Unsigned,
+    3 => Verdict.UnverifiedDependency,
+    4 => Verdict.ExpiredKey,
+    5 => Verdict.InvalidSignature,
+    6 => Verdict.RevokedKey,
+    _ => Verdict.PolicyError,
+  };
+}
+
+// 決定 3.1 の表を、文面から別に書き直した期待値（行: 分類 1〜7、列: warn・enforce。0 通過・1 警告して通過・2 遮断）。
+pub fn group5() -> Int
+  intent "判定表（決定 3.1）の 7 分類 × 2 モードの動作"
+  requires none
+  ensures none
+  effects none
+{
+  let warn_row = hex_bytes("00010101020202");
+  let enforce_row = hex_bytes("00020202020202");
+  let mut n = 1;
+  while n <= 7 {
+    let w = action_code(&decide(&verdict_of(n), &Mode.Warn));
+    let e = action_code(&decide(&verdict_of(n), &Mode.Enforce));
+    if w != warn_row.get(n - 1).unwrap_or(9) || e != enforce_row.get(n - 1).unwrap_or(9) {
+      return 50000 + n;
+    }
+    n = n + 1;
+  }
+  return 0;
+}
+
+fn pad_to(base: &Bytes, size: Int) -> Bytes
+  intent "JSON の後ろへ空白を足して、ちょうど size バイトにする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = base.clone();
+  while out.byte_len() < size {
+    out.push(32);
+  }
+  return out;
+}
+
+fn repeat_json(item: &String, n: Int) -> Bytes
+  intent "item を n 個、コンマでつないだ JSON の並びにする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    if i > 0 {
+      out.push(44);
+    }
+    out.extend(&lit(&item));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn envelope_with_deps(n: Int) -> Bytes
+  intent "依存が n 件の証明（署名は検証しない解析の試験用）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"version\":\"v1\",\"alg\":\"ecdsa-p256-sha256\",\"key_id\":\"00112233445566778899aabbccddeeff\",\"payload\":{\"artifact_kind\":\"native-binary\",\"artifact_name\":\"x\",\"artifact_version\":\"1\",\"artifact_sha256\":\"");
+  out.extend(&lit(&"11111111111111111111111111111111111111111111111111111111111111aa"));
+  out.extend(&lit(&"\",\"built_at\":\"2026-05-27T12:00:00Z\",\"source_repo\":\"o/r\",\"source_commit\":\"1111111111111111111111111111111111111111\",\"dependencies\":["));
+  let mut i = 0;
+  while i < n {
+    if i > 0 {
+      out.push(44);
+    }
+    out.extend(&lit(&"{\"name\":\"d"));
+    out.extend(&lit(&dec(i)));
+    out.extend(&lit(&"\",\"source\":\"o/r\",\"pin\":\"p\",\"sha256\":\"11111111111111111111111111111111111111111111111111111111111111aa\"}"));
+    i = i + 1;
+  }
+  out.extend(&lit(&"]},\"signature\":\"abcd\"}"));
+  return out;
+}
+
+fn env_code(r: Result<Envelope, EnvelopeError>) -> Int
+  intent "証明の解析の結果の番号（成功は 0、失敗は envelope_error_code）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(e) => 0,
+    Err(e) => envelope_error_code(&e),
+  };
+}
+
+fn trust_code(r: Result<TrustBundle, TrustError>) -> Int
+  intent "信頼束の解析の結果の番号（成功は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(b) => 0,
+    Err(e) => trust_error_code(&e),
+  };
+}
+
+fn lock_code(r: Result<LockTable, TableError>) -> Int
+  intent "ロック表の解析の結果の番号（成功は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(l) => 0,
+    Err(e) => table_error_code(&e),
+  };
+}
+
+fn allow_code(r: Result<Allowlist, TableError>) -> Int
+  intent "許可表の解析の結果の番号（成功は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match r {
+    Ok(l) => 0,
+    Err(e) => table_error_code(&e),
+  };
+}
+
+fn group6_run() -> Result<Int, Int>
+  intent "入力サイズ・件数の上限の境界（証明 256 KiB・信頼束/失効一覧/表 512 KiB・依存 1,024 件・信頼束 256 鍵・失効一覧 1,024 件）"
+  requires none
+  ensures none
+  effects none
+{
+  // 証明: 256 KiB ちょうどは通り、1 バイト超は拒否（TooLarge = 1）。
+  let base = doc_bytes(&"0").unwrap_or(Bytes.new());
+  if env_code(parse_envelope(&pad_to(&base, 262144))) != 0 {
+    return Err(60001);
+  }
+  if env_code(parse_envelope(&pad_to(&base, 262145))) != 1 {
+    return Err(60002);
+  }
+  // 依存: 1,024 件は通り、1,025 件は拒否。
+  if env_code(parse_envelope(&envelope_with_deps(1024))) != 0 {
+    return Err(60003);
+  }
+  if env_code(parse_envelope(&envelope_with_deps(1025))) != 1 {
+    return Err(60004);
+  }
+  if env_code(parse_envelope(&envelope_with_deps(0))) != 0 {
+    return Err(60005);
+  }
+  // 信頼束: 512 KiB ちょうどの入力は上限を通り（中身は別の理由で読む）、1 バイト超は TooLarge。256 鍵は件数の上限を通り、257 鍵は TooLarge。
+  let ok_bundle = doc_bytes(&field(&split(&case_line(0), 124), 2)).unwrap_or(Bytes.new());
+  if trust_code(parse_trust_bundle(&pad_to(&ok_bundle, 524288))) != 0 {
+    return Err(60010);
+  }
+  if trust_code(parse_trust_bundle(&pad_to(&ok_bundle, 524289))) != 1 {
+    return Err(60011);
+  }
+  let keys256 = bundle_with_items(256);
+  let keys257 = bundle_with_items(257);
+  if trust_code(parse_trust_bundle(&keys256)) != 2 || trust_code(parse_trust_bundle(&keys257)) != 1 {
+    return Err(60012);
+  }
+  // 失効一覧: 1,024 件は件数の上限を通り（署名・中身は別の理由で拒否）、1,025 件は TooLarge。
+  let bundle = parse_trust_bundle(&ok_bundle).map_err(|e| 60013)?;
+  let iv = time_interval(1780000000, 1780000001).ok_or(60014)?;
+  if rev_code(&revocations_with_items(1024), &bundle, &iv) != 2 || rev_code(&revocations_with_items(1025), &bundle, &iv) != 1 {
+    return Err(60015);
+  }
+  if rev_code(&pad_to(&revocations_with_items(0), 524289), &bundle, &iv) != 1 {
+    return Err(60016);
+  }
+  // ロック表・許可表: 512 KiB ちょうど・1 バイト超、1,024・1,025 件。
+  let lock_doc = doc_bytes(&field(&split(&case_line(0), 124), 6)).unwrap_or(Bytes.new());
+  let allow_doc = doc_bytes(&field(&split(&case_line(0), 124), 7)).unwrap_or(Bytes.new());
+  if lock_code(parse_lock(&pad_to(&lock_doc, 524288))) != 0 || lock_code(parse_lock(&pad_to(&lock_doc, 524289))) != 1 {
+    return Err(60020);
+  }
+  if allow_code(parse_allowlist(&pad_to(&allow_doc, 524288))) != 0 || allow_code(parse_allowlist(&pad_to(&allow_doc, 524289))) != 1 {
+    return Err(60021);
+  }
+  if lock_code(parse_lock(&table_with_items(1024))) != 2 || lock_code(parse_lock(&table_with_items(1025))) != 1 {
+    return Err(60022);
+  }
+  if allow_code(parse_allowlist(&table_with_items(1024))) != 2 || allow_code(parse_allowlist(&table_with_items(1025))) != 1 {
+    return Err(60023);
+  }
+  return Ok(0);
+}
+
+pub fn group6() -> Int
+  intent "試験のグループ（本体は group6_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return code_of(group6_run());
+}
+
+fn bundle_with_items(n: Int) -> Bytes
+  intent "鍵が n 個（中身は空のオブジェクト）の信頼束の JSON を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"version\":\"v1\",\"keys\":[");
+  out.extend(&repeat_json(&"{}", n));
+  out.extend(&lit(&"]}"));
+  return out;
+}
+
+fn table_with_items(n: Int) -> Bytes
+  intent "項目が n 個（中身は空のオブジェクト）の表の JSON を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"version\":\"v1\",\"entries\":[");
+  out.extend(&repeat_json(&"{}", n));
+  out.extend(&lit(&"]}"));
+  return out;
+}
+
+fn revocations_with_items(n: Int) -> Bytes
+  intent "失効が n 個（中身は空のオブジェクト）の失効一覧の JSON を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"version\":\"v1\",\"alg\":\"ecdsa-p256-sha256\",\"key_id\":\"00112233445566778899aabbccddeeff\",\"payload\":{\"revocations\":[");
+  out.extend(&repeat_json(&"{}", n));
+  out.extend(&lit(&"]},\"signature\":\"abcd\"}"));
+  return out;
+}
+
+fn rev_code(data: &Bytes, bundle: &TrustBundle, iv: &TimeInterval) -> Int
+  intent "失効一覧の解析の結果の番号（成功は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match parse_revocations(&data, &bundle, &iv) {
+    Ok(r) => 0,
+    Err(e) => trust_error_code(&e),
+  };
+}
+
+fn group7_run() -> Result<Int, Int>
+  intent "ポリシー（enforce・期限つき warn の 90 日と自動の enforce 切り替え）"
+  requires none
+  ensures none
+  effects none
+{
+  let t = 1780000000;
+  // 期限は declared_at から 90 日ちょうどまで。1 秒超・順序が逆・declared_at が負は作れない。
+  if warn_policy(t, t + 7776000).is_none() || warn_policy(t, t + 7776001).is_some() || warn_policy(t, t).is_some() || warn_policy(t, t - 1).is_some() || warn_policy(0 - 1, 5).is_some() {
+    return Err(70001);
+  }
+  let p = warn_policy(t, t + 1000).ok_or(70002)?;
+  // 区間全体が期限より前のときだけ warn。上端が期限に達したら enforce（切り替えた印つき）。時刻がなければ enforce（印なし）。
+  let before = time_interval(t + 10, t + 999);
+  let at = time_interval(t + 10, t + 1000);
+  let after = time_interval(t + 5000, t + 5001);
+  let (m1, x1) = effective_mode(&p, &before);
+  let (m2, x2) = effective_mode(&p, &at);
+  let (m3, x3) = effective_mode(&p, &after);
+  let (m4, x4) = effective_mode(&p, &None);
+  if mode_code(&m1) != 1 || x1 || mode_code(&m2) != 0 || !x2 || mode_code(&m3) != 0 || !x3 || mode_code(&m4) != 0 || x4 {
+    return Err(70003);
+  }
+  // 既定は enforce: ポリシーを省略した検証で、warn の通過は起きない（場面でも確認済み）。ここでは解析の入口を調べる。
+  if parse_policy(&lit(&"{\"version\":\"v1\",\"mode\":\"enforce\"}")).is_err() {
+    return Err(70004);
+  }
+  if parse_policy(&lit(&"{\"version\":\"v1\"}")).is_ok() || parse_policy(&lit(&"{\"version\":\"v2\",\"mode\":\"enforce\"}")).is_ok() || parse_policy(&lit(&"")).is_ok() {
+    return Err(70005);
+  }
+  if parse_policy(&lit(&"{\"version\":\"v1\",\"mode\":\"warn\",\"declared_at\":5,\"expires_at\":6,\"reason\":\"x\"}")).is_err() {
+    return Err(70006);
+  }
+  return Ok(0);
+}
+
+pub fn group7() -> Int
+  intent "試験のグループ（本体は group7_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return code_of(group7_run());
+}
+
+fn mode_code(m: &Mode) -> Int
+  intent "モードの番号（0 enforce・1 warn）"
+  requires none
+  ensures none
+  effects none
+{
+  return match m {
+    Mode.Enforce => 0,
+    Mode.Warn => 1,
+  };
+}
+
+fn group8_run() -> Result<Int, Int>
+  intent "UTC 誤差区間の境界・用途と有効期間・取得元の接頭辞・許可表の照合"
+  requires none
+  ensures none
+  effects none
+{
+  // 区間は下端 ≤ 上端・下端 ≥ 0。
+  if time_interval(5, 4).is_some() || time_interval(0 - 1, 4).is_some() || time_interval(5, 5).is_none() || time_interval(0, 0).is_none() {
+    return Err(80001);
+  }
+  let iv = time_interval(100, 200).ok_or(80002)?;
+  // 有効なのは、区間全体が [not_before, not_after] に収まるときだけ（両端を含む）。
+  if !within(&iv, 100, 200) || within(&iv, 101, 200) || within(&iv, 100, 199) || !within(&iv, 0, 1000) || within(&iv, 150, 160) {
+    return Err(80003);
+  }
+  // 取得元の接頭辞は、パスの区切りで比べる。
+  if !source_matches(&"goodnasubi/x", &"goodnasubi") || !source_matches(&"goodnasubi", &"goodnasubi") || !source_matches(&"goodnasubi/x/y", &"goodnasubi/x") {
+    return Err(80004);
+  }
+  if source_matches(&"goodnasubi-evil/x", &"goodnasubi") || source_matches(&"goodnas", &"goodnasubi") || source_matches(&"goodnasubix", &"goodnasubi") || source_matches(&"other/x", &"goodnasubi") {
+    return Err(80005);
+  }
+  // 信頼束の有効な鍵の数（用途ごと・status が active・区間全体が期間内）。
+  let row = split(&case_line(0), 124);
+  let bundle = parse_trust_bundle(&doc_bytes(&field(&row, 2)).unwrap_or(Bytes.new())).map_err(|e| 80006)?;
+  let now = time_interval(1780000000, 1780000001).ok_or(80007)?;
+  // 場面の信頼束: ci-build が 2（CI と漏えい鍵）、release が 0（REL は verify_only・OLD は期限切れ）、policy-sign が 1。
+  if active_keys(&bundle, &"ci-build", &now) != 2 || active_keys(&bundle, &"release", &now) != 0 || active_keys(&bundle, &"policy-sign", &now) != 1 {
+    return Err(80008);
+  }
+  if find_key(&bundle, &"00000000000000000000000000000000").is_some() {
+    return Err(80009);
+  }
+  return Ok(0);
+}
+
+pub fn group8() -> Int
+  intent "試験のグループ（本体は group8_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return code_of(group8_run());
+}
+
+// 上限の試験（group6）を除く全部。変異試験で、上限と無関係の変異に使う（group6 は大きな入力を作るので遅い）。
+pub fn run_core() -> Int
+  intent "上限の試験を除く、段 1 の試験を実行する"
+  requires none
+  ensures none
+  effects none
+{
+  let g1 = group1();
+  if g1 != 0 {
+    return g1;
+  }
+  let g2 = group2();
+  if g2 != 0 {
+    return g2;
+  }
+  let g3 = group3();
+  if g3 != 0 {
+    return g3;
+  }
+  let g4 = group4();
+  if g4 != 0 {
+    return g4;
+  }
+  let g5 = group5();
+  if g5 != 0 {
+    return g5;
+  }
+  let g7 = group7();
+  if g7 != 0 {
+    return g7;
+  }
+  return group8();
+}
+
+pub fn run() -> Int
+  intent "段 1 の試験を実行する（0 か最初に落ちた番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let g1 = group1();
+  if g1 != 0 {
+    return g1;
+  }
+  let g2 = group2();
+  if g2 != 0 {
+    return g2;
+  }
+  let g3 = group3();
+  if g3 != 0 {
+    return g3;
+  }
+  let g4 = group4();
+  if g4 != 0 {
+    return g4;
+  }
+  let g5 = group5();
+  if g5 != 0 {
+    return g5;
+  }
+  let g6 = group6();
+  if g6 != 0 {
+    return g6;
+  }
+  let g7 = group7();
+  if g7 != 0 {
+    return g7;
+  }
+  return group8();
+}

@@ -1,0 +1,258 @@
+// ポリシー判定（ADR 0076 決定 3）。入出力を持たない純粋な部品。
+//
+// 検証結果の分類（決定 3.1）: Verified・Unsigned・UnverifiedDependency・ExpiredKey・InvalidSignature・RevokedKey・PolicyError。
+// 既定は enforce（fail-closed）。期限つきの warn（移行期のみ）: `expires_at` は `declared_at` から最大 90 日先まで。期限を過ぎた warn は自動的に enforce へ切り替わる。
+// warn でも、InvalidSignature・RevokedKey・PolicyError は遮断する。
+//
+// ポリシーファイル（`policy.json`）の形（細則。ADR に文面のない、段 1 で決めた点）:
+//   enforce: {"version":"v1","mode":"enforce"}
+//   warn   : {"version":"v1","mode":"warn","declared_at":<UTC 秒>,"expires_at":<UTC 秒>,"reason":"<理由>"}
+//   ポリシー自体が読めない・不正（未知のモード・必須項目の欠落・期限が 90 日を超える・理由なし）は、検証結果 PolicyError。
+
+module forge.policy
+  targets server
+  trust none
+
+use forge.codec.is_text;
+use forge.envelope.EnvelopeError;
+use forge.envelope.child;
+use forge.envelope.int_at;
+use forge.envelope.keys_exactly;
+use forge.envelope.object_fields;
+use forge.envelope.parse_json;
+use forge.envelope.str_field;
+use forge.keys.TimeInterval;
+
+pub fn max_policy_bytes() -> Int
+  intent "ポリシーファイルの入力サイズの上限（16 KiB）"
+  requires none
+  ensures result == 16384
+  effects none
+{
+  return 16384;
+}
+
+pub fn max_warn_window_secs() -> Int
+  intent "warn の期限の最大（declared_at から 90 日）"
+  requires none
+  ensures result == 7776000
+  effects none
+{
+  return 7776000;
+}
+
+pub enum Verdict {
+  Verified,
+  Unsigned,
+  UnverifiedDependency,
+  ExpiredKey,
+  InvalidSignature,
+  RevokedKey,
+  PolicyError,
+}
+
+// 結果コードの番号（1 Verified・2 Unsigned・3 UnverifiedDependency・4 ExpiredKey・5 InvalidSignature・6 RevokedKey・7 PolicyError）。
+pub fn verdict_code(v: &Verdict) -> Int
+  intent "検証結果の分類の番号（1〜7）"
+  requires none
+  ensures 1 <= result && result <= 7
+  effects none
+{
+  return match v {
+    Verdict.Verified => 1,
+    Verdict.Unsigned => 2,
+    Verdict.UnverifiedDependency => 3,
+    Verdict.ExpiredKey => 4,
+    Verdict.InvalidSignature => 5,
+    Verdict.RevokedKey => 6,
+    Verdict.PolicyError => 7,
+  };
+}
+
+pub fn verdict_name(v: &Verdict) -> String
+  intent "検証結果の分類の名前（観測・レポート用）"
+  requires none
+  ensures none
+  effects none
+{
+  return match v {
+    Verdict.Verified => "Verified",
+    Verdict.Unsigned => "Unsigned",
+    Verdict.UnverifiedDependency => "UnverifiedDependency",
+    Verdict.ExpiredKey => "ExpiredKey",
+    Verdict.InvalidSignature => "InvalidSignature",
+    Verdict.RevokedKey => "RevokedKey",
+    Verdict.PolicyError => "PolicyError",
+  };
+}
+
+pub enum Mode {
+  Enforce,
+  Warn,
+}
+
+pub fn mode_name(m: &Mode) -> String
+  intent "執行モードの名前"
+  requires none
+  ensures none
+  effects none
+{
+  return match m {
+    Mode.Enforce => "enforce",
+    Mode.Warn => "warn",
+  };
+}
+
+pub struct Policy {
+  mode: Mode,
+  declared_at: Int,
+  expires_at: Int,
+}
+
+pub fn enforce_policy() -> Policy
+  intent "既定のポリシー（enforce）"
+  requires none
+  ensures none
+  effects none
+{
+  return Policy { mode: Mode.Enforce, declared_at: 0, expires_at: 0 };
+}
+
+// 期限つき warn のポリシーを作る（試験・設定用）。declared_at < expires_at <= declared_at + 90 日でなければ None。
+pub fn warn_policy(declared_at: Int, expires_at: Int) -> Option<Policy>
+  intent "期限つき warn のポリシーを作る（期限が declared_at から 90 日を超える・順序が逆なら None）"
+  requires none
+  ensures none
+  effects none
+{
+  if declared_at < 0 || expires_at <= declared_at || expires_at - declared_at > max_warn_window_secs() {
+    return None;
+  }
+  return Some(Policy { mode: Mode.Warn, declared_at: declared_at, expires_at: expires_at });
+}
+
+pub fn parse_policy(data: &Bytes) -> Result<Policy, Int>
+  intent "ポリシーファイルを厳格に読む（失敗は番号: 1 上限超過・2 不正・3 warn の条件違反）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_policy_bytes()).map_err(|e| match e {
+    EnvelopeError.TooLarge => 1,
+    _ => 2,
+  })?;
+  let f = object_fields(&v, v.root()).ok_or(2)?;
+  let version = str_field(&v, &f, &"version").ok_or(2)?;
+  let mode = str_field(&v, &f, &"mode").ok_or(2)?;
+  if version != "v1" {
+    return Err(2);
+  }
+  if mode == "enforce" {
+    if !keys_exactly(&f, &"version,mode") {
+      return Err(2);
+    }
+    return Ok(enforce_policy());
+  }
+  if mode != "warn" || !keys_exactly(&f, &"version,mode,declared_at,expires_at,reason") {
+    return Err(2);
+  }
+  let reason = str_field(&v, &f, &"reason").ok_or(2)?;
+  let d_idx = child(&f, &"declared_at").ok_or(2)?;
+  let e_idx = child(&f, &"expires_at").ok_or(2)?;
+  let declared = int_at(&v, d_idx).ok_or(2)?;
+  let expires = int_at(&v, e_idx).ok_or(2)?;
+  if !is_text(&reason, 256) {
+    return Err(2);
+  }
+  return warn_policy(declared, expires).ok_or(3);
+}
+
+// 実効の執行モード。warn は、時刻の区間全体が期限（expires_at）より前のときだけ有効。期限を過ぎた・時刻を取得できないときは enforce（fail-closed）。
+// 2 つ目の値は、期限切れで自動的に enforce へ切り替わったか（WARN を記録する契機）。
+pub fn effective_mode(p: &Policy, time: &Option<TimeInterval>) -> (Mode, Bool)
+  intent "ポリシーの実効のモードを返す（期限切れの warn は enforce へ切り替え、切り替えたかも返す）"
+  requires none
+  ensures none
+  effects none
+{
+  match p.mode {
+    Mode.Enforce => {
+      return (Mode.Enforce, false);
+    }
+    Mode.Warn => {}
+  }
+  match time {
+    None => {
+      return (Mode.Enforce, false);
+    }
+    Some(iv) => {
+      if iv.upper_secs < p.expires_at {
+        return (Mode.Warn, false);
+      }
+      return (Mode.Enforce, true);
+    }
+  }
+}
+
+pub enum Action {
+  // 通過（INFO）。
+  Pass,
+  // 警告して通過（WARN）。
+  PassWarn,
+  // 遮断（ERROR）。
+  Block,
+}
+
+pub fn action_code(a: &Action) -> Int
+  intent "動作の番号（0 通過・1 警告して通過・2 遮断。終了コードの 0・0・1 に対応）"
+  requires none
+  ensures 0 <= result && result <= 2
+  effects none
+{
+  return match a {
+    Action.Pass => 0,
+    Action.PassWarn => 1,
+    Action.Block => 2,
+  };
+}
+
+// 決定 3.1 の表。
+pub fn decide(v: &Verdict, mode: &Mode) -> Action
+  intent "検証結果と実効のモードから動作を決める（warn でも InvalidSignature・RevokedKey・PolicyError は遮断）"
+  requires none
+  ensures none
+  effects none
+{
+  match v {
+    Verdict.Verified => {
+      return Action.Pass;
+    }
+    Verdict.InvalidSignature => {
+      return Action.Block;
+    }
+    Verdict.RevokedKey => {
+      return Action.Block;
+    }
+    Verdict.PolicyError => {
+      return Action.Block;
+    }
+    _ => {}
+  }
+  return match mode {
+    Mode.Warn => Action.PassWarn,
+    Mode.Enforce => Action.Block,
+  };
+}
+
+pub fn level_name(a: &Action) -> String
+  intent "動作に対応するログの水準（ADR 0067。通過は INFO、warn 通過は WARN、遮断は ERROR）"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Action.Pass => "INFO",
+    Action.PassWarn => "WARN",
+    Action.Block => "ERROR",
+  };
+}
