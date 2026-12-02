@@ -171,6 +171,31 @@ fn basename(path: &String) -> String
   return Path.new(&path).file_name().unwrap_or("");
 }
 
+fn split_last_colon(s: &String) -> List<String>
+  intent "最後のコロンで 2 つに分ける（名前にコロンを含められる。コロンがなければ 1 要素）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut last = 0 - 1;
+  let mut i = 0;
+  while i < b.byte_len() {
+    if b.get(i).unwrap_or(0) == 58 {
+      last = i;
+    }
+    i = i + 1;
+  }
+  let mut out = List.new();
+  if last < 0 {
+    out.push(s.clone());
+    return out;
+  }
+  out.push(b.slice(0, last).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or(""));
+  out.push(b.slice(last + 1, b.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or(""));
+  return out;
+}
+
 fn parse_measured(items: &List<String>) -> Result<List<MeasuredDep>, String>
   intent "`--measured 名前:sha256` の一覧を読む（形が違えば失敗）"
   requires none
@@ -181,12 +206,12 @@ fn parse_measured(items: &List<String>) -> Result<List<MeasuredDep>, String>
   let mut i = 0;
   while i < items.len() {
     let item = items.get(i).map(|v| v.clone()).unwrap_or("");
-    let parts = split_on(&item, 58);
+    let parts = split_last_colon(&item);
+    let name = parts.get(0).map(|v| v.clone()).unwrap_or("");
+    let sha = parts.get(1).map(|v| v.clone()).unwrap_or("");
     if parts.len() != 2 {
       return Err("--measured must be name:sha256");
     }
-    let name = parts.get(0).map(|v| v.clone()).unwrap_or("");
-    let sha = parts.get(1).map(|v| v.clone()).unwrap_or("");
     if name.byte_len() == 0 || sha.byte_len() != 64 || !is_lower_hex(&sha) {
       return Err("--measured must be name:sha256 (64 lowercase hex digits)");
     }
@@ -312,11 +337,14 @@ fn emit(report: &Bytes, report_path: &Option<String>) -> Result<Unit, String>
   let text = report.to_string_utf8().unwrap_or("");
   let n = text.byte_len();
   let line = text.as_bytes().slice(0, n - 1).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+  match report_path {
+    None => {}
+    Some(p) => {
+      write_new(&p, &report).map_err(|c| io_message(&"the report file", c))?;
+    }
+  }
   console.log(&line);
-  return match report_path {
-    None => Ok(unit_value()),
-    Some(p) => write_new(&p, &report).map_err(|c| io_message(&"the report file", c)),
-  };
+  return Ok(unit_value());
 }
 
 fn unit_value()

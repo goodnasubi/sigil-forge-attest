@@ -301,6 +301,21 @@ def s_sign_verify(env):
     r3 = env.run(*fx.verify_args(extra=["--report", "r1.json"]), tag="verify+report-exists")
     check(r3.rc == 2 and "report file" in r3.err and "already exist" in r3.err, "既存のレポートの上書きを拒否しない: %r" % r3.err)
     check(env.read("r1.json") == r2.out.encode(), "既存のレポートが書き換わった")
+    check(r3.out == "", "レポートを書けないのに標準出力へ結果を出した: %r" % r3.out)
+    r4 = env.run(*fx.verify_args(extra=["--report", "nodir/r.json"]), tag="verify+report-unwritable")
+    check(r4.rc == 2 and r4.out == "", "書けないレポートの場合に標準出力が空でない: %r" % r4.out)
+    # 名前にコロンを含む依存（npm:foo）: 実測は最後のコロンで分ける。
+    cdeps = [dep("npm:foo", source="npmjs/org"), dep("beta", source="goodnasubi/sigil-hourglass-time", pin="a" * 40)]
+    env.write("lock.json", lock_bytes(cdeps))
+    env.write("allow.json", allow_bytes(cdeps))
+    r5 = env.run(*fx.sign_args(out="colon.attest.json", deps=cdeps), tag="sign colon dep")
+    check(r5.rc == 0, "コロンを含む名前の依存の署名に失敗した: %r" % r5.err)
+    expect_report(env.run(*fx.verify_args(attest="colon.attest.json", measured=cdeps), tag="verify colon dep"), 0, "Verified", 1, key_id=fx.ci.kid)
+    r6 = env.run("check-deps", "--lock", "lock.json", "--allowlist", "allow.json", "--attest", "colon.attest.json", "--measured", "npm:foo:" + cdeps[0]["sha256"],
+                 "--measured", "beta:" + cdeps[1]["sha256"], tag="check-deps colon dep")
+    check(r6.rc == 0, "check-deps がコロンを含む名前の実測を読めない: %r %r" % (r6.out, r6.err))
+    env.write("lock.json", lock_bytes(fx.deps))
+    env.write("allow.json", allow_bytes(fx.deps))
     # 秘密がファイルにも出ていない。
     for name in ("out.attest.json", "r1.json"):
         for s in env.secrets:
@@ -487,7 +502,11 @@ def s_store_keys(env):
         if n.startswith("k") and n[1:].isdigit() and len(n) == 4:
             mode = int(n[1:], 8)
             if mode % 64 != 0:
-                check(got[n] == "err:2", "0o%o の鍵が拒否されない: %s" % (mode, got[n]))
+                # 所有者が読めない権限（0o040 など）は、root 以外では権限の判定より前に開けず（err:1）、読める場合（root・所有者の読み取りあり）は err:2。どちらも拒否。
+                if os.access(os.path.join(d, n), os.R_OK):
+                    check(got[n] == "err:2", "0o%o の鍵が権限で拒否されない: %s" % (mode, got[n]))
+                else:
+                    check(got[n] in ("err:1", "err:2"), "0o%o の鍵が拒否されない: %s" % (mode, got[n]))
             elif os.access(os.path.join(d, n), os.R_OK):
                 check(got[n] == "ok:" + fx.ci.kid, "0o%o の鍵が読めない: %s" % (mode, got[n]))
             else:
