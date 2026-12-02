@@ -723,13 +723,15 @@ fn check_deps_inner(a: &Args) -> Result<Int, String>
     Some(iv) => Some((iv.lower_secs, iv.upper_secs)),
     None => None,
   };
-  let ts_secs = match opt_iv {
-    Some(iv) => iv.upper_secs,
-    None => 0,
-  };
   let r = report_input("check-deps", None, failures, "", mode_name(&mode), reason, verdict_code(&verdict), verdict_name(&verdict), action_name(&act), rep_time, warn_expired);
-  let obs = observe_input(ts_secs, level_name(&act), dep_msg(&act), "dep_check", verdict_name(&verdict), mode_name(&mode), "", "", "", "", repo, dep_name, warn_expired);
-  emit_observe(&obs_path, &observe_ndjson(&obs))?;
+  if obs_path.is_some() {
+    let ts_secs = match opt_iv {
+      Some(iv) => iv.upper_secs,
+      None => clock.unix_seconds().ok_or("the system clock is unavailable")?,
+    };
+    let obs = observe_input(ts_secs, level_name(&act), dep_msg(&act), "dep_check", verdict_name(&verdict), mode_name(&mode), "", "", "", "", repo, dep_name, warn_expired);
+    emit_observe(&obs_path, &observe_ndjson(&obs))?;
+  }
   emit(&report_json(&r), &report_path)?;
   return Ok(match action_code(&act) == 2 {
     true => 1,

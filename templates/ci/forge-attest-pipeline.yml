@@ -26,13 +26,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Fetch dependency files
+        run: |
+          set -euo pipefail
+          mkdir -p out/deps
+          # 各リポジトリの依存取得手順で、dep-lock.json に記載された各依存の実体ファイルを
+          # out/deps/<name> へ配置する（以下のループは空ファイルを作る雛形。実リポジトリで置き換える）。
+          jq -r '.entries[].name' dep-lock.json > out/deps.manifest
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            mkdir -p "$(dirname "out/deps/${name}")"
+            : > "out/deps/${name}"
+          done < out/deps.manifest
+
       - name: Run dependency check before build
         id: check_deps
         run: |
+          set -euo pipefail
           mkdir -p out/reports out/observe
           # 実運用形式の dep-lock.json（name/source/pin/sha256）と dep-allowlist.json をビルド前に照合する。
           # 依存ファイルの実測は --measured-file name:path でチャンク SHA-256 を計算する。
           # 移行期は --policy policy.json と --clock-error 5 を併用する（省略時は既定 enforce）。
+          MEASURED_ARGS=()
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            MEASURED_ARGS+=(--measured-file "${name}:out/deps/${name}")
+          done < <(jq -r '.entries[].name' dep-lock.json)
           forge-attest check-deps \
             --lock dep-lock.json \
             --allowlist dep-allowlist.json \
@@ -40,7 +59,16 @@ jobs:
             --clock-error 5 \
             --repo "${GITHUB_REPOSITORY}" \
             --report out/reports/dep-check.report.json \
-            --observe-log out/observe/dep-check.ndjson
+            --observe-log out/observe/dep-check.ndjson \
+            "${MEASURED_ARGS[@]}"
+
+      - name: Upload fetched dependencies for build and verify-gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetched-deps
+          path: |
+            out/deps
+            out/deps.manifest
 
       - name: Upload dependency check report and observe log
         if: always()
@@ -61,17 +89,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Download verified dependencies
+        uses: actions/download-artifact@v4
+        with:
+          name: fetched-deps
+          path: out
+
       - name: Build artifact
         run: |
+          set -euo pipefail
           mkdir -p out/artifacts
-          # 各リポジトリのビルド手順で成果物を out/artifacts/app へ出力する。
+          # 各リポジトリのビルド手順で out/deps 配下の検証済み依存を使って成果物を out/artifacts/app へ出力する。
           echo "replace with repository build command" > out/artifacts/app
+          # 隔離署名ジョブへ渡すビルド依存メタデータ（name/source/pin/sha256）を成果物と一緒に保存する。
+          cp dep-lock.json out/artifacts/build-deps.json
 
-      - name: Upload built artifact
+      - name: Upload built artifact and dependency metadata
         uses: actions/upload-artifact@v4
         with:
           name: build-artifact
-          path: out/artifacts/app
+          path: |
+            out/artifacts/app
+            out/artifacts/build-deps.json
 
   # 段階 2: 隔離署名ジョブ（保護ブランチ／リリースタグのみ。PR ジョブへ署名鍵を渡さない）
   sign-artifact:
@@ -107,6 +146,11 @@ jobs:
             chmod 600 "$KEY_FILE"
           )
           unset SIGNING_KEY_B64
+          DEP_ARGS=()
+          while IFS= read -r dep; do
+            [ -n "$dep" ] || continue
+            DEP_ARGS+=(--dep "$dep")
+          done < <(jq -r '.entries[] | "\(.name),\(.source),\(.pin),\(.sha256)"' out/artifacts/build-deps.json)
           BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           forge-attest sign \
             --key "$KEY_FILE" \
@@ -120,7 +164,8 @@ jobs:
             --source-repo "${GITHUB_REPOSITORY}" \
             --source-commit "${GITHUB_SHA}" \
             --clock-error 5 \
-            --observe-log out/observe/sign.ndjson
+            --observe-log out/observe/sign.ndjson \
+            "${DEP_ARGS[@]}"
         env:
           SIGNING_KEY_B64: ${{ secrets.FORGE_ATTEST_SIGNING_KEY_B64 }}
 
@@ -150,6 +195,12 @@ jobs:
           name: build-artifact
           path: out/artifacts
 
+      - name: Download verified dependencies for measurement
+        uses: actions/download-artifact@v4
+        with:
+          name: fetched-deps
+          path: out
+
       - name: Download detached attestation when signed
         if: needs.sign-artifact.result == 'success'
         uses: actions/download-artifact@v4
@@ -165,6 +216,11 @@ jobs:
           if [ -f out/attest/app.attest.json ]; then
             ATTEST_ARGS=(--attest out/attest/app.attest.json)
           fi
+          MEASURED_ARGS=()
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            MEASURED_ARGS+=(--measured-file "${name}:out/deps/${name}")
+          done < <(jq -r '.entries[].name' dep-lock.json)
           # 保護ブランチ／タグは policy-enforce.json（または省略の既定 enforce）、
           # 移行期の開発 PR は期限付き policy-warn.json を使う（段階 B）。
           POLICY_FILE="policy-enforce.json"
@@ -183,6 +239,7 @@ jobs:
             --clock-error 5 \
             --report out/reports/verify.report.json \
             --observe-log out/observe/verify.ndjson \
+            "${MEASURED_ARGS[@]}" \
             "${ATTEST_ARGS[@]}"
 
       - name: Upload verification report and observe log

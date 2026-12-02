@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -312,7 +313,8 @@ def s_operational_formats(env):
     env.write("op/dep-lock.json", op_lock_bytes(deps))
     env.write("op/dep-allowlist.json", allow_bytes(allow_entries))
 
-    # 1. 実運用ロック表 + --measured-file でのビルド前チェック正常通過。
+    # 1. 実運用ロック表 + --measured-file でのビルド前チェック正常通過（時刻フラグなしでも観測ログは実時刻になる）。
+    t_before = int(time.time())
     r = env.run(
         "check-deps",
         "--lock", "op/dep-lock.json",
@@ -322,9 +324,27 @@ def s_operational_formats(env):
         "--repo", REPO,
         "--observe-log", "op/ok.ndjson",
         tag="op-ok",
-        check_files=("op/ok.ndjson",),
     )
+    t_after = int(time.time())
     parse_report(r, 0, "check-deps", "Verified", "pass")
+    lo_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_before - 5))
+    hi_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_after + 5))
+    obs_eval = parse_observe_ndjson(env.read("op/ok.ndjson", 0), 1)[0]
+    check(
+        obs_eval["ts"] != "1970-01-01T00:00:00Z" and lo_ts <= obs_eval["ts"] <= hi_ts,
+        "時刻フラグなし check-deps の観測時刻が実時刻ではない: got=%r range=[%s, %s]" % (obs_eval["ts"], lo_ts, hi_ts),
+    )
+    check(obs_eval["level"] == "INFO" and obs_eval["fields"]["event"] == "dep_check" and obs_eval["fields"]["repo"] == REPO, "op-ok obs 不正: %r" % obs_eval)
+    if len(env.dirs) > 1:
+        obs_nat = parse_observe_ndjson(env.read("op/ok.ndjson", 1), 1)[0]
+        check(
+            obs_nat["ts"] != "1970-01-01T00:00:00Z" and lo_ts <= obs_nat["ts"] <= hi_ts,
+            "時刻フラグなし check-deps（ネイティブ）の観測時刻が実時刻ではない: got=%r range=[%s, %s]" % (obs_nat["ts"], lo_ts, hi_ts),
+        )
+        check(
+            {k: v for k, v in obs_eval.items() if k != "ts"} == {k: v for k, v in obs_nat.items() if k != "ts"},
+            "op-ok の観測ログ（ts 以外）が評価器とネイティブで違う: %r vs %r" % (obs_eval, obs_nat),
+        )
 
     # 2. symlink の --measured-file は実行エラー（終了コード 2）で拒否される。
     r = env.run(
@@ -461,12 +481,22 @@ def verify_workflow_template():
         check("FORGE_ATTEST_SIGNING_KEY" not in body, "非署名ジョブ %s に署名鍵シークレットが含まれている" % non_sign)
         check("release-signing" not in body, "非署名ジョブ %s に保護環境が含まれている" % non_sign)
         check("forge-attest sign" not in body, "非署名ジョブ %s が sign を呼んでいる" % non_sign)
+    dep_body = "\n".join(jobs["dep-check"])
+    check("--measured-file" in dep_body and '"${MEASURED_ARGS[@]}"' in dep_body, "dep-check が --measured-file を渡していない")
+    check("name: fetched-deps" in dep_body, "dep-check が取得済み依存をアップロードしていない")
+    build_body = "\n".join(jobs["build"])
+    check("name: fetched-deps" in build_body, "build が取得済み依存を受け取っていない")
+    check("out/artifacts/build-deps.json" in build_body, "build が依存メタデータを成果物と一緒に保存していない")
     sign_body = "\n".join(jobs["sign-artifact"])
     check("github.event_name != 'pull_request'" in sign_body, "sign-artifact に PR 除外条件がない")
     check("environment: release-signing" in sign_body, "sign-artifact に保護環境がない")
     check("chmod 600" in sign_body, "sign-artifact に鍵権限 600 設定がない")
     check("trap 'rm -rf" in sign_body, "sign-artifact に一時鍵の確実な削除 trap がない")
     check("unset SIGNING_KEY_B64" in sign_body, "sign-artifact で環境変数から鍵を消していない")
+    check("out/artifacts/build-deps.json" in sign_body and "--dep" in sign_body and '"${DEP_ARGS[@]}"' in sign_body, "sign-artifact がビルド依存メタデータを --dep で渡していない")
+    verify_body = "\n".join(jobs["verify-gate"])
+    check("name: fetched-deps" in verify_body, "verify-gate が取得済み依存を受け取っていない")
+    check("--measured-file" in verify_body and '"${MEASURED_ARGS[@]}"' in verify_body, "verify-gate が --measured-file を渡していない")
 
 
 def s_ci_three_stages_and_isolation(env):
