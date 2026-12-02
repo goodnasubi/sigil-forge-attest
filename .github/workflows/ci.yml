@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # main と、作業ブランチ（claude/** など）。PR の pull_request が起動しないとき（Issue #3）にも、push で CI が走るようにする。
+    branches: [main, 'claude/**', 'agy/**', 'codex/**']
   pull_request:
+  # 手動で起動できる（pull_request・push のイベントが届かないときの切り分けと再実行に使う）。
+  workflow_dispatch:
 
 permissions:
   contents: read
