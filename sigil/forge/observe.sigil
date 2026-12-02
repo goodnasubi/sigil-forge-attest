@@ -1,0 +1,152 @@
+// sigil-argus-observe 契約（ADR 0076 決定 4.2・ADR 0067 決定 2）に沿った NDJSON 観測ログの生成。
+// 入出力を持たない純粋な部品。1 行あたり 64 KiB（65,536 バイト）以下、キーは辞書順・空白なし、末尾に改行 1 つ。
+//
+// 必須フィールド: ts（UTC RFC 3339）, component（"sigil-forge-attest"）, level（INFO/WARN/ERROR）, msg
+// fields: artifact_kind, artifact_name, artifact_sha256, dep_name, event, key_id, policy_mode, repo, result
+// 非出力契約: 秘密鍵・Secret の中身・未検証の生バイト列・認証トークンは一切出力しない。
+
+module forge.observe
+  targets server
+  trust none
+
+use forge.codec.is_lower_hex;
+use forge.codec.is_text;
+use forge.codec.json_string;
+use forge.codec.lit;
+use forge.report.format_rfc3339_utc;
+
+pub fn max_log_line_bytes() -> Int
+  intent "NDJSON ログ 1 行の最大バイト数（64 KiB。ADR 0067 決定 2.1）"
+  requires none
+  ensures result == 65536
+  effects none
+{
+  return 65536;
+}
+
+pub fn component_name() -> String
+  intent "出力元部品名（ADR 0076 決定 4.2）"
+  requires none
+  ensures result == "sigil-forge-attest"
+  effects none
+{
+  return "sigil-forge-attest";
+}
+
+pub struct ObserveInput {
+  ts_secs: Int,
+  level: String,
+  msg: String,
+  event: String,
+  result_name: String,
+  policy_mode: String,
+  artifact_kind: String,
+  artifact_name: String,
+  artifact_sha256: String,
+  key_id: String,
+  repo: String,
+  dep_name: String,
+  warn_expired: Bool,
+}
+
+pub fn observe_input(ts_secs: Int, level: String, msg: String, event: String, result_name: String, policy_mode: String, artifact_kind: String, artifact_name: String, artifact_sha256: String, key_id: String, repo: String, dep_name: String, warn_expired: Bool) -> ObserveInput
+  intent "観測ログの入力をまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  return ObserveInput { ts_secs: ts_secs, level: level, msg: msg, event: event, result_name: result_name, policy_mode: policy_mode, artifact_kind: artifact_kind, artifact_name: artifact_name, artifact_sha256: artifact_sha256, key_id: key_id, repo: repo, dep_name: dep_name, warn_expired: warn_expired };
+}
+
+fn safe_opt_text(s: &String) -> String
+  intent "観測ログ用の安全な文字列（空なら空、印字可能 ASCII 256 バイト以内ならそのまま、それ以外は \"(invalid)\"）"
+  requires none
+  ensures none
+  effects none
+{
+  if s.byte_len() == 0 {
+    return "";
+  }
+  return match is_text(&s, 256) {
+    true => s.clone(),
+    false => "(invalid)",
+  };
+}
+
+fn safe_hex(s: &String, expected_len: Int) -> String
+  intent "期待長さの小文字 hex だけを通す（それ以外は空文字列にして未検証バイト列の混入を防ぐ）"
+  requires none
+  ensures none
+  effects none
+{
+  if s.byte_len() == expected_len && is_lower_hex(&s) {
+    return s.clone();
+  }
+  return "";
+}
+
+fn safe_level(s: &String) -> String
+  intent "ログ水準（INFO・WARN・ERROR 以外は ERROR に倒す）"
+  requires none
+  ensures none
+  effects none
+{
+  if s == "INFO" || s == "WARN" || s == "ERROR" {
+    return s.clone();
+  }
+  return "ERROR";
+}
+
+fn render_line(ts: &String, level: &String, msg: &String, r: &ObserveInput) -> Bytes
+  intent "NDJSON ログ 1 行（キーは辞書順・空白なし・末尾改行 1 つ）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&lit(&"{\"component\":"));
+  out.extend(&json_string(&component_name()));
+  out.extend(&lit(&",\"fields\":{\"artifact_kind\":"));
+  out.extend(&json_string(&safe_opt_text(&r.artifact_kind)));
+  out.extend(&lit(&",\"artifact_name\":"));
+  out.extend(&json_string(&safe_opt_text(&r.artifact_name)));
+  out.extend(&lit(&",\"artifact_sha256\":"));
+  out.extend(&json_string(&safe_hex(&r.artifact_sha256, 64)));
+  out.extend(&lit(&",\"dep_name\":"));
+  out.extend(&json_string(&safe_opt_text(&r.dep_name)));
+  out.extend(&lit(&",\"event\":"));
+  out.extend(&json_string(&safe_opt_text(&r.event)));
+  out.extend(&lit(&",\"key_id\":"));
+  out.extend(&json_string(&safe_hex(&r.key_id, 32)));
+  out.extend(&lit(&",\"policy_mode\":"));
+  out.extend(&json_string(&safe_opt_text(&r.policy_mode)));
+  out.extend(&lit(&",\"repo\":"));
+  out.extend(&json_string(&safe_opt_text(&r.repo)));
+  out.extend(&lit(&",\"result\":"));
+  out.extend(&json_string(&safe_opt_text(&r.result_name)));
+  out.extend(&lit(&"},\"level\":"));
+  out.extend(&json_string(&safe_level(&level)));
+  out.extend(&lit(&",\"msg\":"));
+  out.extend(&json_string(&safe_opt_text(&msg)));
+  out.extend(&lit(&",\"ts\":"));
+  out.extend(&json_string(&ts));
+  out.push(125);
+  out.push(10);
+  return out;
+}
+
+// 観測ログ（NDJSON）を生成する。warn 期限切れで自動 enforce 化したときは、WARN の移行記録行に続けて本結果行を出す。
+pub fn observe_ndjson(r: &ObserveInput) -> Bytes
+  intent "決定 4.2 契約に沿った NDJSON 観測ログのバイト列を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let ts = format_rfc3339_utc(r.ts_secs);
+  let mut out = Bytes.new();
+  if r.warn_expired {
+    out.extend(&render_line(&ts, &"WARN", &"warn policy expired; automatically switched to enforce", &r));
+  }
+  out.extend(&render_line(&ts, &r.level, &r.msg, &r));
+  return out;
+}

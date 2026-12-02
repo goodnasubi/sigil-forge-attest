@@ -1,0 +1,196 @@
+# ADR 0076 決定 5: CI 3 段階（依存チェック → 隔離署名 → 検証ゲート）のワークフロー雛形
+#
+# 隔離原則:
+#   - dep-check / build / verify-gate の各ジョブには本番署名鍵を渡さない（PR ジョブからの鍵隔離）。
+#   - sign-artifact ジョブは保護ブランチ（main）およびリリースタグのみで実行し、PR では絶対に起動しない。
+#   - 署名鍵は環境変数に残さず、権限 0600 の一時ファイルとして配置し、署名直後に必ず削除する。
+#   - 段階間の結果受け渡しは、終了コード（0/1/2）・構造化レポート JSON・観測 NDJSON（決定 4.2）で行う。
+
+name: Forge Attest Pipeline (Template)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  # 段階 1: 依存チェック（ソース取得直後・ビルド前。署名鍵なし）
+  dep-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run dependency check before build
+        id: check_deps
+        run: |
+          mkdir -p out/reports out/observe
+          # 実運用形式の dep-lock.json（name/source/pin/sha256）と dep-allowlist.json をビルド前に照合する。
+          # 依存ファイルの実測は --measured-file name:path でチャンク SHA-256 を計算する。
+          # 移行期は --policy policy.json と --clock-error 5 を併用する（省略時は既定 enforce）。
+          forge-attest check-deps \
+            --lock dep-lock.json \
+            --allowlist dep-allowlist.json \
+            --policy policy.json \
+            --clock-error 5 \
+            --repo "${GITHUB_REPOSITORY}" \
+            --report out/reports/dep-check.report.json \
+            --observe-log out/observe/dep-check.ndjson
+
+      - name: Upload dependency check report and observe log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-attest-dep-check
+          path: |
+            out/reports/dep-check.report.json
+            out/observe/dep-check.ndjson
+          if-no-files-found: ignore
+
+  # ビルド・試験ジョブ（PR でも実行。署名鍵なし）
+  build:
+    needs: [dep-check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build artifact
+        run: |
+          mkdir -p out/artifacts
+          # 各リポジトリのビルド手順で成果物を out/artifacts/app へ出力する。
+          echo "replace with repository build command" > out/artifacts/app
+
+      - name: Upload built artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-artifact
+          path: out/artifacts/app
+
+  # 段階 2: 隔離署名ジョブ（保護ブランチ／リリースタグのみ。PR ジョブへ署名鍵を渡さない）
+  sign-artifact:
+    needs: [build]
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-artifact
+          path: out/artifacts
+
+      - name: Sign artifact in isolated job
+        # 秘密鍵は保護環境のシークレットから受け取り、0600 の一時ファイルへ書いて即座に削除する。
+        # 環境変数に生の鍵を残さないため、このステップ内だけで処理し後続ステップへ引き継がない。
+        run: |
+          set -euo pipefail
+          mkdir -p out/attest out/observe
+          KEY_DIR=$(mktemp -d)
+          chmod 700 "$KEY_DIR"
+          KEY_FILE="$KEY_DIR/signing.key"
+          trap 'rm -rf "$KEY_DIR"' EXIT
+          (
+            umask 077
+            printf '%s' "${SIGNING_KEY_B64}" | base64 -d > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+          )
+          unset SIGNING_KEY_B64
+          BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          forge-attest sign \
+            --key "$KEY_FILE" \
+            --trust-bundle trust-bundle.json \
+            --revocations revocations.json \
+            --artifact out/artifacts/app \
+            --out out/attest/app.attest.json \
+            --kind native-binary \
+            --version "${GITHUB_REF_NAME}" \
+            --built-at "$BUILT_AT" \
+            --source-repo "${GITHUB_REPOSITORY}" \
+            --source-commit "${GITHUB_SHA}" \
+            --clock-error 5 \
+            --observe-log out/observe/sign.ndjson
+        env:
+          SIGNING_KEY_B64: ${{ secrets.FORGE_ATTEST_SIGNING_KEY_B64 }}
+
+      - name: Upload detached attestation only (never the key)
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-attestation
+          path: |
+            out/attest/app.attest.json
+            out/observe/sign.ndjson
+
+  # 段階 3: 検証ゲート（リリース公開直前・配備／起動前。署名鍵なし、信頼束のみ）
+  verify-gate:
+    needs: [build, sign-artifact]
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (needs.sign-artifact.result == 'success' || needs.sign-artifact.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-artifact
+          path: out/artifacts
+
+      - name: Download detached attestation when signed
+        if: needs.sign-artifact.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: build-attestation
+          path: out
+
+      - name: Verify artifact at release/deploy gate
+        run: |
+          set -euo pipefail
+          mkdir -p out/reports out/observe
+          ATTEST_ARGS=()
+          if [ -f out/attest/app.attest.json ]; then
+            ATTEST_ARGS=(--attest out/attest/app.attest.json)
+          fi
+          # 保護ブランチ／タグは policy-enforce.json（または省略の既定 enforce）、
+          # 移行期の開発 PR は期限付き policy-warn.json を使う（段階 B）。
+          POLICY_FILE="policy-enforce.json"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -f policy-warn.json ]; then
+            POLICY_FILE="policy-warn.json"
+          fi
+          forge-attest verify \
+            --artifact out/artifacts/app \
+            --trust-bundle trust-bundle.json \
+            --revocations revocations.json \
+            --lock dep-lock.json \
+            --allowlist dep-allowlist.json \
+            --policy "$POLICY_FILE" \
+            --kind native-binary \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clock-error 5 \
+            --report out/reports/verify.report.json \
+            --observe-log out/observe/verify.ndjson \
+            "${ATTEST_ARGS[@]}"
+
+      - name: Upload verification report and observe log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-attest-verify
+          path: |
+            out/reports/verify.report.json
+            out/observe/verify.ndjson
+          if-no-files-found: ignore

@@ -1,0 +1,7 @@
+{
+  "version": "v1",
+  "mode": "warn",
+  "declared_at": 1780000000,
+  "expires_at": 1782592000,
+  "reason": "stage-a migration: inventory unsigned artifacts and dependencies"
+}
