@@ -1,0 +1,423 @@
+// 信頼束（`trust-bundle.json`）・失効一覧（`revocations.json`）・UTC 誤差区間の判定（ADR 0076 決定 2.3）。入出力を持たない純粋な部品。
+//
+// 信頼束: {"version":"v1","keys":[{"key_id","public_key"（非圧縮 65 バイトの小文字 hex）,"scope","not_before","not_after"（UTC 秒の整数）,"status"}]}
+//   scope は `ci-build`・`release`・`policy-sign`、status は `active`・`verify_only`。key_id は公開鍵の SHA-256 の先頭 16 バイト。
+// 失効一覧: 管理用（`policy-sign`）の鍵で署名された、エンベロープと同じ形。payload は {"revocations":[{"key_id","revoked_at","reason"}]}。
+//   署名は文脈接頭辞 `sigil-forge-attest-v1\n` と正規化済みの payload の連結に対する ECDSA。検証できない・読めない失効一覧は、検証器全体を fail-closed にする。
+// 細則（ADR に文面のない、段 1 で決めた点）: 信頼束は 256 件まで、失効一覧は 1,024 件まで。重複する key_id は拒否する。信頼束そのものは、信頼の起点として外から渡す（署名しない）。
+
+module forge.keys
+  targets server
+  trust none
+
+use forge.codec.concat;
+use forge.codec.dec;
+use forge.codec.hex_decode;
+use forge.codec.is_lower_hex;
+use forge.codec.is_text;
+use forge.codec.json_string;
+use forge.codec.lit;
+use forge.envelope.EnvelopeError;
+use forge.envelope.array_items;
+use forge.envelope.child;
+use forge.envelope.context_prefix;
+use forge.envelope.int_at;
+use forge.envelope.keys_exactly;
+use forge.envelope.object_fields;
+use forge.envelope.parse_json;
+use forge.envelope.str_field;
+use forge.sign.key_id_of;
+use forge.sign.verify_message;
+
+pub fn max_bundle_bytes() -> Int
+  intent "信頼束・失効一覧の入力サイズの上限（512 KiB）"
+  requires none
+  ensures result == 524288
+  effects none
+{
+  return 524288;
+}
+
+pub fn max_bundle_keys() -> Int
+  intent "信頼束の鍵の数の上限（256）"
+  requires none
+  ensures result == 256
+  effects none
+{
+  return 256;
+}
+
+pub fn max_revocations() -> Int
+  intent "失効一覧の項目の数の上限（1,024）"
+  requires none
+  ensures result == 1024
+  effects none
+{
+  return 1024;
+}
+
+// ADR 0074 決定 5 の UTC 誤差区間 [下端, 上端]（Unix 秒。下端は切り下げ、上端は切り上げた値）。
+pub struct TimeInterval {
+  lower_secs: Int,
+  upper_secs: Int,
+}
+
+// 区間を作る。時刻を取得できない・未同期のときは、呼び出し側が区間を作らず（None）、検証を成功させない。
+pub fn time_interval(lower_secs: Int, upper_secs: Int) -> Option<TimeInterval>
+  intent "下端と上端から UTC 誤差区間を作る（下端が負、または下端が上端より大きければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  if lower_secs < 0 || lower_secs > upper_secs {
+    return None;
+  }
+  return Some(TimeInterval { lower_secs: lower_secs, upper_secs: upper_secs });
+}
+
+// 区間全体が [not_before, not_after] に収まるか（`not_before <= 下端` かつ `上端 <= not_after`）。区間がまたぐときは有効と断定しない。
+pub fn within(iv: &TimeInterval, not_before: Int, not_after: Int) -> Bool
+  intent "誤差区間の全体が有効期間 [not_before, not_after] に収まるか"
+  requires none
+  ensures none
+  effects none
+{
+  return not_before <= iv.lower_secs && iv.upper_secs <= not_after;
+}
+
+pub struct TrustEntry {
+  key_id: String,
+  public_key: Bytes,
+  scope: String,
+  not_before: Int,
+  not_after: Int,
+  status: String,
+}
+
+pub struct TrustBundle {
+  keys: List<TrustEntry>,
+}
+
+pub enum TrustError {
+  // 入力が上限を超える。
+  TooLarge,
+  // JSON として読めない・スキーマ・値の形式が不正。
+  Malformed,
+  // key_id が公開鍵と合わない・同じ key_id が重複する・公開鍵が曲線上にない。
+  BadKey,
+  // 失効一覧の署名を検証できない（署名者が信頼束にない・用途が `policy-sign` でない・期間外・署名不一致）。
+  BadSignature,
+}
+
+pub fn trust_error_code(e: &TrustError) -> Int
+  intent "信頼束・失効一覧の失敗の番号（1 上限超過・2 不正・3 鍵・4 署名）"
+  requires none
+  ensures 1 <= result && result <= 4
+  effects none
+{
+  return match e {
+    TrustError.TooLarge => 1,
+    TrustError.Malformed => 2,
+    TrustError.BadKey => 3,
+    TrustError.BadSignature => 4,
+  };
+}
+
+fn scope_ok(s: &String) -> Bool
+  intent "scope が ci-build・release・policy-sign のいずれか"
+  requires none
+  ensures none
+  effects none
+{
+  return s == "ci-build" || s == "release" || s == "policy-sign";
+}
+
+fn status_ok(s: &String) -> Bool
+  intent "status が active か verify_only"
+  requires none
+  ensures none
+  effects none
+{
+  return s == "active" || s == "verify_only";
+}
+
+fn map_env(e: EnvelopeError) -> TrustError
+  intent "JSON の読み取りの失敗を、信頼束・失効一覧の失敗にする"
+  requires none
+  ensures none
+  effects none
+{
+  return match e {
+    EnvelopeError.TooLarge => TrustError.TooLarge,
+    _ => TrustError.Malformed,
+  };
+}
+
+fn entry_of(v: &JsonValue, idx: Int) -> Result<TrustEntry, TrustError>
+  intent "信頼束の鍵 1 件を読む（キーは 6 項目だけ）"
+  requires none
+  ensures none
+  effects none
+{
+  let f = object_fields(&v, idx).ok_or(TrustError.Malformed)?;
+  if !keys_exactly(&f, &"key_id,public_key,scope,not_before,not_after,status") {
+    return Err(TrustError.Malformed);
+  }
+  let key_id = str_field(&v, &f, &"key_id").ok_or(TrustError.Malformed)?;
+  let pk_hex = str_field(&v, &f, &"public_key").ok_or(TrustError.Malformed)?;
+  let scope = str_field(&v, &f, &"scope").ok_or(TrustError.Malformed)?;
+  let status = str_field(&v, &f, &"status").ok_or(TrustError.Malformed)?;
+  let nb_idx = child(&f, &"not_before").ok_or(TrustError.Malformed)?;
+  let na_idx = child(&f, &"not_after").ok_or(TrustError.Malformed)?;
+  let nb = int_at(&v, nb_idx).ok_or(TrustError.Malformed)?;
+  let na = int_at(&v, na_idx).ok_or(TrustError.Malformed)?;
+  if !scope_ok(&scope) || !status_ok(&status) || nb < 0 || na < nb || pk_hex.byte_len() != 130 || !is_lower_hex(&pk_hex) {
+    return Err(TrustError.Malformed);
+  }
+  let pk = hex_decode(&pk_hex).ok_or(TrustError.Malformed)?;
+  if key_id_of(&pk) != key_id {
+    return Err(TrustError.BadKey);
+  }
+  if EcdsaP256PublicKey.from_bytes(&pk).is_err() {
+    return Err(TrustError.BadKey);
+  }
+  return Ok(TrustEntry { key_id: key_id, public_key: pk, scope: scope, not_before: nb, not_after: na, status: status });
+}
+
+pub fn parse_trust_bundle(data: &Bytes) -> Result<TrustBundle, TrustError>
+  intent "信頼束を厳格に読む（上限・スキーマ・key_id と公開鍵の一致・重複なし）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_bundle_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TrustError.Malformed)?;
+  if !keys_exactly(&f, &"version,keys") {
+    return Err(TrustError.Malformed);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(TrustError.Malformed)?;
+  if version != "v1" {
+    return Err(TrustError.Malformed);
+  }
+  let k_idx = child(&f, &"keys").ok_or(TrustError.Malformed)?;
+  let items = array_items(&v, k_idx).ok_or(TrustError.Malformed)?;
+  if items.len() > max_bundle_keys() {
+    return Err(TrustError.TooLarge);
+  }
+  let mut keys: List<TrustEntry> = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let e = entry_of(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1))?;
+    let mut j = 0;
+    while j < keys.len() {
+      match keys.get(j) {
+        Some(prev) => {
+          if prev.key_id == e.key_id {
+            return Err(TrustError.BadKey);
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    keys.push(e);
+    i = i + 1;
+  }
+  return Ok(TrustBundle { keys: keys });
+}
+
+pub fn find_key(b: &TrustBundle, key_id: &String) -> Option<TrustEntry>
+  intent "信頼束から key_id の鍵を探す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < b.keys.len() {
+    match b.keys.get(i) {
+      Some(e) => {
+        if e.key_id == key_id.clone() {
+          return Some(e.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+// 信頼束の有効な鍵（期間内。区間全体が収まる）の数。用途ごとの観測に使う。
+pub fn active_keys(b: &TrustBundle, scope: &String, iv: &TimeInterval) -> Int
+  intent "scope が一致し、status が active で、区間全体が有効期間に収まる鍵の数"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  let mut i = 0;
+  while i < b.keys.len() {
+    match b.keys.get(i) {
+      Some(e) => {
+        if e.scope == scope.clone() && e.status == "active" && within(&iv, e.not_before, e.not_after) {
+          n = n + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
+pub struct RevocationEntry {
+  key_id: String,
+  revoked_at: Int,
+  reason: String,
+}
+
+pub struct Revocations {
+  entries: List<RevocationEntry>,
+}
+
+pub fn empty_revocations() -> Revocations
+  intent "失効なしの一覧（署名つきで読んだ結果が空のとき）"
+  requires none
+  ensures none
+  effects none
+{
+  return Revocations { entries: List.new() };
+}
+
+fn revocation_of(v: &JsonValue, idx: Int) -> Result<RevocationEntry, TrustError>
+  intent "失効 1 件を読む（キーは key_id・reason・revoked_at だけ）"
+  requires none
+  ensures none
+  effects none
+{
+  let f = object_fields(&v, idx).ok_or(TrustError.Malformed)?;
+  if !keys_exactly(&f, &"key_id,revoked_at,reason") {
+    return Err(TrustError.Malformed);
+  }
+  let key_id = str_field(&v, &f, &"key_id").ok_or(TrustError.Malformed)?;
+  let reason = str_field(&v, &f, &"reason").ok_or(TrustError.Malformed)?;
+  let r_idx = child(&f, &"revoked_at").ok_or(TrustError.Malformed)?;
+  let at = int_at(&v, r_idx).ok_or(TrustError.Malformed)?;
+  if key_id.byte_len() != 32 || !is_lower_hex(&key_id) || at < 0 || !is_text(&reason, 256) {
+    return Err(TrustError.Malformed);
+  }
+  return Ok(RevocationEntry { key_id: key_id, revoked_at: at, reason: reason });
+}
+
+// 失効一覧の正規化済みペイロード: {"revocations":[{"key_id":..,"reason":..,"revoked_at":N}]}（キー順・空白なし）。
+pub fn canonical_revocations(r: &Revocations) -> Bytes
+  intent "失効一覧のペイロードの決定的な JSON バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"revocations\":[");
+  let mut i = 0;
+  while i < r.entries.len() {
+    if i > 0 {
+      out.push(44);
+    }
+    match r.entries.get(i) {
+      Some(e) => {
+        out.extend(&lit(&"{\"key_id\":"));
+        out.extend(&json_string(&e.key_id));
+        out.extend(&lit(&",\"reason\":"));
+        out.extend(&json_string(&e.reason));
+        out.extend(&lit(&",\"revoked_at\":"));
+        out.extend(&lit(&dec(e.revoked_at)));
+        out.push(125);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.extend(&lit(&"]}"));
+  return out;
+}
+
+// 署名つきの失効一覧を読み、署名・署名者の用途と期間を検証する。どれかが満たされなければ Err（検証器全体が fail-closed）。
+pub fn parse_revocations(data: &Bytes, bundle: &TrustBundle, iv: &TimeInterval) -> Result<Revocations, TrustError>
+  intent "署名つきの失効一覧を厳格に読み、policy-sign の鍵の署名を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_bundle_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TrustError.Malformed)?;
+  if !keys_exactly(&f, &"version,alg,key_id,payload,signature") {
+    return Err(TrustError.Malformed);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(TrustError.Malformed)?;
+  let alg = str_field(&v, &f, &"alg").ok_or(TrustError.Malformed)?;
+  let key_id = str_field(&v, &f, &"key_id").ok_or(TrustError.Malformed)?;
+  let sig = str_field(&v, &f, &"signature").ok_or(TrustError.Malformed)?;
+  let p_idx = child(&f, &"payload").ok_or(TrustError.Malformed)?;
+  if version != "v1" || alg != "ecdsa-p256-sha256" || key_id.byte_len() != 32 || !is_lower_hex(&key_id) || sig.byte_len() > 144 {
+    return Err(TrustError.Malformed);
+  }
+  let pf = object_fields(&v, p_idx).ok_or(TrustError.Malformed)?;
+  if !keys_exactly(&pf, &"revocations") {
+    return Err(TrustError.Malformed);
+  }
+  let items_idx = child(&pf, &"revocations").ok_or(TrustError.Malformed)?;
+  let items = array_items(&v, items_idx).ok_or(TrustError.Malformed)?;
+  if items.len() > max_revocations() {
+    return Err(TrustError.TooLarge);
+  }
+  let mut entries: List<RevocationEntry> = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let e = revocation_of(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1))?;
+    let mut j = 0;
+    while j < entries.len() {
+      match entries.get(j) {
+        Some(prev) => {
+          if prev.key_id == e.key_id {
+            return Err(TrustError.Malformed);
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    entries.push(e);
+    i = i + 1;
+  }
+  let revs = Revocations { entries: entries };
+  // 署名者: 信頼束にあり、用途が policy-sign で、区間全体が有効期間に収まる鍵。
+  let signer = find_key(&bundle, &key_id).ok_or(TrustError.BadSignature)?;
+  if signer.scope != "policy-sign" || !within(&iv, signer.not_before, signer.not_after) {
+    return Err(TrustError.BadSignature);
+  }
+  let msg = concat(&lit(&context_prefix()), &canonical_revocations(&revs));
+  if !verify_message(&signer.public_key, &msg, &sig) {
+    return Err(TrustError.BadSignature);
+  }
+  return Ok(revs);
+}
+
+pub fn is_revoked(r: &Revocations, key_id: &String) -> Bool
+  intent "key_id が失効一覧にあるか（作成時刻にかかわらず全件拒否）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < r.entries.len() {
+    match r.entries.get(i) {
+      Some(e) => {
+        if e.key_id == key_id.clone() {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}

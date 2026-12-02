@@ -1,0 +1,316 @@
+// 符号化の補助（hex・10 進・UTC の日時・正規化 JSON の文字列）。ADR 0076 決定 2.1。入出力を持たない純粋な部品。
+
+module forge.codec
+  targets server
+  trust none
+
+fn nibble(c: Int) -> Int
+  intent "小文字の 16 進 1 文字（ASCII）を 0〜15 にする。それ以外は -1（大文字も受け付けない）"
+  requires none
+  ensures none
+  effects none
+{
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  if c >= 97 && c <= 102 {
+    return c - 97 + 10;
+  }
+  return 0 - 1;
+}
+
+pub fn is_lower_hex(s: &String) -> Bool
+  intent "空でなく、小文字の 16 進だけか"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() == 0 {
+    return false;
+  }
+  let mut i = 0;
+  while i < b.byte_len() {
+    if nibble(b.get(i).unwrap_or(0)) < 0 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// 小文字の 16 進を Bytes にする。奇数桁・小文字でない文字は None。
+pub fn hex_decode(s: &String) -> Option<Bytes>
+  intent "小文字の 16 進の文字列を Bytes にする（奇数桁・大文字・16 進でない文字は None）"
+  requires none
+  ensures none
+  effects none
+{
+  let text = s.as_bytes();
+  if text.byte_len() % 2 != 0 {
+    return None;
+  }
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < text.byte_len() {
+    let hi = nibble(text.get(i).unwrap_or(0));
+    let lo = nibble(text.get(i + 1).unwrap_or(0));
+    if hi < 0 || lo < 0 {
+      return None;
+    }
+    out.push(hi * 16 + lo);
+    i = i + 2;
+  }
+  return Some(out);
+}
+
+pub fn hex_encode(b: &Bytes) -> String
+  intent "Bytes を小文字の 16 進の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let v = b.get(i).unwrap_or(0);
+    let hi = v / 16;
+    let lo = v % 16;
+    out.push(match hi < 10 {
+      true => 48 + hi,
+      false => 97 + hi - 10,
+    });
+    out.push(match lo < 10 {
+      true => 48 + lo,
+      false => 97 + lo - 10,
+    });
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
+
+pub fn dec(n: Int) -> String
+  intent "整数を 10 進の文字列にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut v = n;
+  if v < 0 {
+    out.push(45);
+    v = 0 - v;
+  }
+  let mut digits = Bytes.new();
+  if v == 0 {
+    digits.push(48);
+  }
+  while v > 0 {
+    digits.push(48 + v % 10);
+    v = v / 10;
+  }
+  let mut i = digits.byte_len();
+  while i > 0 {
+    i = i - 1;
+    out.push(digits.get(i).unwrap_or(48));
+  }
+  return out.to_string_utf8().unwrap_or("0");
+}
+
+// 名前・版・取得元などの識別子に使える文字: 英数字と `. _ / @ + : -`（ASCII。正規化で曖昧さを作らない）。長さは 1 以上 max 以下。
+pub fn is_ident(s: &String, max: Int) -> Bool
+  intent "識別子の文字（英数字と . _ / @ + : -）だけで、長さが 1 以上 max 以下か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() < 1 || b.byte_len() > max {
+    return false;
+  }
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 47 || c == 64 || c == 43 || c == 58 || c == 45;
+    if !ok {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// 説明文（失効の理由など）に使える文字: 印字可能な ASCII（0x20〜0x7e）。長さは 1 以上 max 以下。
+pub fn is_text(s: &String, max: Int) -> Bool
+  intent "印字可能な ASCII だけで、長さが 1 以上 max 以下か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() < 1 || b.byte_len() > max {
+    return false;
+  }
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 32 || c > 126 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+// 正規化 JSON の文字列（引用符つき）。`"` と `\\` だけをエスケープする（入力は is_ident・is_text で、ASCII の印字可能な文字に限っている）。
+pub fn json_string(s: &String) -> Bytes
+  intent "文字列を正規化 JSON の文字列（引用符つき。\\ と \" だけをエスケープ）にする"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut out = Bytes.new();
+  out.push(34);
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == 34 || c == 92 {
+      out.push(92);
+    }
+    out.push(c);
+    i = i + 1;
+  }
+  out.push(34);
+  return out;
+}
+
+fn digit_at(b: &Bytes, i: Int) -> Int
+  intent "i 番目の 10 進の 1 桁（なければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let c = b.get(i).unwrap_or(0);
+  if c >= 48 && c <= 57 {
+    return c - 48;
+  }
+  return 0 - 1;
+}
+
+fn num(b: &Bytes, start: Int, count: Int) -> Int
+  intent "start から count 桁の 10 進の数（桁が 10 進でなければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut v = 0;
+  let mut i = 0;
+  while i < count {
+    let d = digit_at(&b, start + i);
+    if d < 0 {
+      return 0 - 1;
+    }
+    v = v * 10 + d;
+    i = i + 1;
+  }
+  return v;
+}
+
+fn is_leap(y: Int) -> Bool
+  intent "グレゴリオ暦のうるう年か"
+  requires none
+  ensures none
+  effects none
+{
+  return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+}
+
+fn days_in_month(y: Int, m: Int) -> Int
+  intent "月の日数"
+  requires 1 <= m && m <= 12
+  ensures none
+  effects none
+{
+  if m == 2 {
+    if is_leap(y) {
+      return 29;
+    }
+    return 28;
+  }
+  if m == 4 || m == 6 || m == 9 || m == 11 {
+    return 30;
+  }
+  return 31;
+}
+
+// 1970-01-01 から y-m-d までの日数（Howard Hinnant の days_from_civil）。
+fn days_from_civil(y: Int, m: Int, d: Int) -> Int
+  intent "暦の日付を、1970-01-01 からの日数にする"
+  requires 1 <= m && m <= 12
+  ensures none
+  effects none
+{
+  let mut yy = y;
+  if m <= 2 {
+    yy = y - 1;
+  }
+  let era = yy / 400;
+  let yoe = yy - era * 400;
+  let mut mp = m - 3;
+  if m <= 2 {
+    mp = m + 9;
+  }
+  let doy = (153 * mp + 2) / 5 + d - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+// `YYYY-MM-DDTHH:MM:SSZ`（UTC。小数秒・オフセット・うるう秒の 60 は受け付けない）を Unix 秒にする。1970-01-01 以上 2100-01-01 未満。
+pub fn parse_rfc3339_utc(s: &String) -> Option<Int>
+  intent "UTC の RFC 3339（YYYY-MM-DDTHH:MM:SSZ）を Unix 秒にする（形式・暦・範囲が不正なら None）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  if b.byte_len() != 20 {
+    return None;
+  }
+  if b.get(4).unwrap_or(0) != 45 || b.get(7).unwrap_or(0) != 45 || b.get(10).unwrap_or(0) != 84 || b.get(13).unwrap_or(0) != 58 || b.get(16).unwrap_or(0) != 58 || b.get(19).unwrap_or(0) != 90 {
+    return None;
+  }
+  let y = num(&b, 0, 4);
+  let mo = num(&b, 5, 2);
+  let d = num(&b, 8, 2);
+  let h = num(&b, 11, 2);
+  let mi = num(&b, 14, 2);
+  let se = num(&b, 17, 2);
+  if y < 1970 || y > 2099 || mo < 1 || mo > 12 || d < 1 || h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 59 {
+    return None;
+  }
+  if d > days_in_month(y, mo) {
+    return None;
+  }
+  return Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se);
+}
+
+pub fn concat(a: &Bytes, b: &Bytes) -> Bytes
+  intent "Bytes を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = a.clone();
+  out.extend(&b);
+  return out;
+}
+
+pub fn lit(s: &String) -> Bytes
+  intent "文字列リテラルを Bytes にする"
+  requires none
+  ensures none
+  effects none
+{
+  return s.as_bytes();
+}

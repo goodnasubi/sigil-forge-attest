@@ -1,0 +1,492 @@
+// 証明エンベロープ（`v1`）の構文解析・上限検査・正規化（ADR 0076 決定 2.1）。入出力を持たない純粋な部品。
+// 厳格な解析: 未知の版・方式、必須項目の欠落、未知または余剰のフィールド、型違い、上限超過はすべて拒否する。
+// 正規化: ペイロードは、キーを辞書順に並べ、空白を入れない決定的な JSON のバイト列にする（依存の配列は与えられた順）。
+// 署名・検証の対象は、固定の文脈接頭辞 `sigil-forge-attest-v1\n` と正規化済みペイロードの連結。
+// 細則（ADR に文面のない、段 1 で決めた点）: 依存の項目は `name`・`source`（取得元の組織／リポジトリ）・`pin`（ピン留めのコミット SHA またはリリース版）・`sha256`。
+// `built_at` は `YYYY-MM-DDTHH:MM:SSZ`（UTC・小数秒なし）。識別子は英数字と `. _ / @ + : -` だけ（正規化の曖昧さをなくす）。
+
+module forge.envelope
+  targets server
+  trust none
+
+use forge.codec.concat;
+use forge.codec.hex_decode;
+use forge.codec.is_ident;
+use forge.codec.is_lower_hex;
+use forge.codec.json_string;
+use forge.codec.lit;
+use forge.codec.parse_rfc3339_utc;
+
+pub fn max_envelope_bytes() -> Int
+  intent "証明エンベロープの入力サイズの上限（256 KiB）"
+  requires none
+  ensures result == 262144
+  effects none
+{
+  return 262144;
+}
+
+pub fn max_dependencies() -> Int
+  intent "1 つの証明の依存エントリの上限（1,024 件）"
+  requires none
+  ensures result == 1024
+  effects none
+{
+  return 1024;
+}
+
+pub fn context_prefix() -> String
+  intent "署名・検証の文脈接頭辞（ドメイン分離）"
+  requires none
+  ensures result == "sigil-forge-attest-v1\n"
+  effects none
+{
+  return "sigil-forge-attest-v1\n";
+}
+
+pub struct Dependency {
+  name: String,
+  source: String,
+  pin: String,
+  sha256: String,
+}
+
+pub struct Payload {
+  artifact_kind: String,
+  artifact_name: String,
+  artifact_version: String,
+  artifact_sha256: String,
+  built_at: String,
+  source_repo: String,
+  source_commit: String,
+  dependencies: List<Dependency>,
+}
+
+pub struct Envelope {
+  version: String,
+  alg: String,
+  key_id: String,
+  payload: Payload,
+  signature: String,
+}
+
+pub enum EnvelopeError {
+  // 入力が上限を超える（証明 256 KiB・依存 1,024 件）。
+  TooLarge,
+  // JSON として読めない（構文・深さ・重複キー）。
+  BadJson,
+  // 未知の版・方式。
+  BadVersion,
+  // 必須項目の欠落、未知または余剰のフィールド、型違い。
+  BadSchema,
+  // 値の形式が不正（hex の桁数・文字、日時、識別子、署名の長さ）。
+  BadValue,
+}
+
+pub fn envelope_error_code(e: &EnvelopeError) -> Int
+  intent "証明の解析の失敗の番号（1 上限超過・2 JSON 不正・3 版・方式・4 スキーマ・5 値の形式）"
+  requires none
+  ensures 1 <= result && result <= 5
+  effects none
+{
+  return match e {
+    EnvelopeError.TooLarge => 1,
+    EnvelopeError.BadJson => 2,
+    EnvelopeError.BadVersion => 3,
+    EnvelopeError.BadSchema => 4,
+    EnvelopeError.BadValue => 5,
+  };
+}
+
+// ---- JSON の読み取り（厳格なスキーマ） ----
+
+pub fn node_at(v: &JsonValue, idx: Int) -> Option<JsonNode>
+  intent "ノード表の idx 番目のノード（範囲外は None）"
+  requires none
+  ensures none
+  effects none
+{
+  let nodes = v.nodes();
+  return match nodes.get(idx) {
+    Some(n) => Some(n.clone()),
+    None => None,
+  };
+}
+
+pub fn object_fields(v: &JsonValue, idx: Int) -> Option<List<JsonField>>
+  intent "idx 番目のノードがオブジェクトならそのフィールドの一覧（そうでなければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Object(f) => Some(f),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn array_items(v: &JsonValue, idx: Int) -> Option<List<Int>>
+  intent "idx 番目のノードが配列ならその子の番号の一覧（そうでなければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Array(items) => Some(items),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn string_at(v: &JsonValue, idx: Int) -> Option<String>
+  intent "idx 番目のノードが文字列ならその値（そうでなければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Str(s) => Some(s),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+pub fn int_at(v: &JsonValue, idx: Int) -> Option<Int>
+  intent "idx 番目のノードが整数ならその値（そうでなければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  return match node_at(&v, idx) {
+    Some(n) => match n {
+      JsonNode.Int(i) => Some(i + 0),
+      _ => None,
+    },
+    None => None,
+  };
+}
+
+// フィールドの名前の集合が、期待するキーの並び（コンマ区切り）と過不足なく一致するか。キーの重複は JSON の解析が拒否している。
+pub fn keys_exactly(fields: &List<JsonField>, expected: &String) -> Bool
+  intent "オブジェクトのキーが、期待するキー（コンマ区切り）と過不足なく一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let want = expected.as_bytes();
+  let mut names = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i <= want.byte_len() {
+    let c = match i < want.byte_len() {
+      true => want.get(i).unwrap_or(44),
+      false => 44,
+    };
+    if c == 44 {
+      names.push(cur.to_string_utf8().unwrap_or(""));
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  if fields.len() != names.len() {
+    return false;
+  }
+  let mut k = 0;
+  while k < names.len() {
+    let mut found = false;
+    let mut j = 0;
+    while j < fields.len() {
+      match fields.get(j) {
+        Some(f) => {
+          if f.name() == names.get(k).map(|s| s.clone()).unwrap_or("") {
+            found = true;
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    if !found {
+      return false;
+    }
+    k = k + 1;
+  }
+  return true;
+}
+
+pub fn child(fields: &List<JsonField>, key: &String) -> Option<Int>
+  intent "オブジェクトの key の子の番号（なければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(f) => {
+        if f.name() == key.clone() {
+          return Some(f.index() + 0);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn str_field(v: &JsonValue, fields: &List<JsonField>, key: &String) -> Option<String>
+  intent "オブジェクトの key の文字列の値（なければ・文字列でなければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = child(&fields, &key)?;
+  return string_at(&v, idx);
+}
+
+pub fn parse_json(data: &Bytes, limit: Int) -> Result<JsonValue, EnvelopeError>
+  intent "上限を調べてから JSON として読む"
+  requires none
+  ensures none
+  effects none
+{
+  if data.byte_len() > limit {
+    return Err(EnvelopeError.TooLarge);
+  }
+  return json.parse(&data).map_err(|e| EnvelopeError.BadJson);
+}
+
+// ---- 値の検査 ----
+
+fn sha256_hex_ok(s: &String) -> Bool
+  intent "小文字 hex 64 文字か"
+  requires none
+  ensures none
+  effects none
+{
+  return s.byte_len() == 64 && is_lower_hex(&s);
+}
+
+fn dependency_of(v: &JsonValue, idx: Int) -> Result<Dependency, EnvelopeError>
+  intent "依存 1 件を読む（キーは name・pin・sha256・source だけ）"
+  requires none
+  ensures none
+  effects none
+{
+  let f = object_fields(&v, idx).ok_or(EnvelopeError.BadSchema)?;
+  if !keys_exactly(&f, &"name,source,pin,sha256") {
+    return Err(EnvelopeError.BadSchema);
+  }
+  let name = str_field(&v, &f, &"name").ok_or(EnvelopeError.BadSchema)?;
+  let source = str_field(&v, &f, &"source").ok_or(EnvelopeError.BadSchema)?;
+  let pin = str_field(&v, &f, &"pin").ok_or(EnvelopeError.BadSchema)?;
+  let sha = str_field(&v, &f, &"sha256").ok_or(EnvelopeError.BadSchema)?;
+  if !is_ident(&name, 256) || !is_ident(&source, 256) || !is_ident(&pin, 128) || !sha256_hex_ok(&sha) {
+    return Err(EnvelopeError.BadValue);
+  }
+  return Ok(Dependency { name: name, source: source, pin: pin, sha256: sha });
+}
+
+pub fn dependencies_of(v: &JsonValue, idx: Int) -> Result<List<Dependency>, EnvelopeError>
+  intent "依存の配列を読む（1,024 件まで。名前の重複は拒否する）"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array_items(&v, idx).ok_or(EnvelopeError.BadSchema)?;
+  if items.len() > max_dependencies() {
+    return Err(EnvelopeError.TooLarge);
+  }
+  let mut out: List<Dependency> = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let d = dependency_of(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1))?;
+    let mut j = 0;
+    while j < out.len() {
+      match out.get(j) {
+        Some(prev) => {
+          if prev.name == d.name {
+            return Err(EnvelopeError.BadValue);
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    out.push(d);
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+fn payload_of(v: &JsonValue, idx: Int) -> Result<Payload, EnvelopeError>
+  intent "ペイロードを読む（キーは 8 項目だけ）"
+  requires none
+  ensures none
+  effects none
+{
+  let f = object_fields(&v, idx).ok_or(EnvelopeError.BadSchema)?;
+  if !keys_exactly(&f, &"artifact_kind,artifact_name,artifact_version,artifact_sha256,built_at,source_repo,source_commit,dependencies") {
+    return Err(EnvelopeError.BadSchema);
+  }
+  let kind = str_field(&v, &f, &"artifact_kind").ok_or(EnvelopeError.BadSchema)?;
+  let name = str_field(&v, &f, &"artifact_name").ok_or(EnvelopeError.BadSchema)?;
+  let ver = str_field(&v, &f, &"artifact_version").ok_or(EnvelopeError.BadSchema)?;
+  let sha = str_field(&v, &f, &"artifact_sha256").ok_or(EnvelopeError.BadSchema)?;
+  let built = str_field(&v, &f, &"built_at").ok_or(EnvelopeError.BadSchema)?;
+  let repo = str_field(&v, &f, &"source_repo").ok_or(EnvelopeError.BadSchema)?;
+  let commit = str_field(&v, &f, &"source_commit").ok_or(EnvelopeError.BadSchema)?;
+  let dep_idx = child(&f, &"dependencies").ok_or(EnvelopeError.BadSchema)?;
+  let deps = dependencies_of(&v, dep_idx)?;
+  if !is_ident(&kind, 64) || !is_ident(&name, 256) || !is_ident(&ver, 128) || !sha256_hex_ok(&sha) || !is_ident(&repo, 256) {
+    return Err(EnvelopeError.BadValue);
+  }
+  if commit.byte_len() != 40 || !is_lower_hex(&commit) || parse_rfc3339_utc(&built).is_none() {
+    return Err(EnvelopeError.BadValue);
+  }
+  return Ok(Payload { artifact_kind: kind, artifact_name: name, artifact_version: ver, artifact_sha256: sha, built_at: built, source_repo: repo, source_commit: commit, dependencies: deps });
+}
+
+// 証明エンベロープを読む。
+pub fn parse_envelope(data: &Bytes) -> Result<Envelope, EnvelopeError>
+  intent "証明エンベロープ（v1）を厳格に読む（上限・版・方式・スキーマ・値の形式）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_envelope_bytes())?;
+  let f = object_fields(&v, v.root()).ok_or(EnvelopeError.BadSchema)?;
+  if !keys_exactly(&f, &"version,alg,key_id,payload,signature") {
+    return Err(EnvelopeError.BadSchema);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(EnvelopeError.BadSchema)?;
+  let alg = str_field(&v, &f, &"alg").ok_or(EnvelopeError.BadSchema)?;
+  let key_id = str_field(&v, &f, &"key_id").ok_or(EnvelopeError.BadSchema)?;
+  let sig = str_field(&v, &f, &"signature").ok_or(EnvelopeError.BadSchema)?;
+  let p_idx = child(&f, &"payload").ok_or(EnvelopeError.BadSchema)?;
+  if version != "v1" || alg != "ecdsa-p256-sha256" {
+    return Err(EnvelopeError.BadVersion);
+  }
+  let payload = payload_of(&v, p_idx)?;
+  if key_id.byte_len() != 32 || !is_lower_hex(&key_id) {
+    return Err(EnvelopeError.BadValue);
+  }
+  if sig.byte_len() > 144 || sig.byte_len() % 2 != 0 || !is_lower_hex(&sig) {
+    return Err(EnvelopeError.BadValue);
+  }
+  return Ok(Envelope { version: version, alg: alg, key_id: key_id, payload: payload, signature: sig });
+}
+
+// ---- 正規化 ----
+
+fn put_member(out: &mut Bytes, key: &String, value: &String, first: Bool)
+  intent "\"key\":\"value\" を書く（先頭でなければ , を前に付ける）"
+  requires none
+  ensures none
+  effects none
+{
+  if !first {
+    out.push(44);
+  }
+  out.extend(&json_string(&key));
+  out.push(58);
+  out.extend(&json_string(&value));
+}
+
+pub fn canonical_dependency(d: &Dependency) -> Bytes
+  intent "依存 1 件の正規化 JSON（キーは name・pin・sha256・source の順）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.push(123);
+  put_member(&mut out, &"name", &d.name, true);
+  put_member(&mut out, &"pin", &d.pin, false);
+  put_member(&mut out, &"sha256", &d.sha256, false);
+  put_member(&mut out, &"source", &d.source, false);
+  out.push(125);
+  return out;
+}
+
+// 正規化済みペイロード: キーを辞書順（artifact_kind・artifact_name・artifact_sha256・artifact_version・built_at・dependencies・source_commit・source_repo）に並べ、空白を入れない。
+pub fn canonical_payload(p: &Payload) -> Bytes
+  intent "ペイロードの決定的な JSON バイト列（キー順・空白なし）を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.push(123);
+  put_member(&mut out, &"artifact_kind", &p.artifact_kind, true);
+  put_member(&mut out, &"artifact_name", &p.artifact_name, false);
+  put_member(&mut out, &"artifact_sha256", &p.artifact_sha256, false);
+  put_member(&mut out, &"artifact_version", &p.artifact_version, false);
+  put_member(&mut out, &"built_at", &p.built_at, false);
+  out.extend(&lit(&",\"dependencies\":["));
+  let mut i = 0;
+  while i < p.dependencies.len() {
+    if i > 0 {
+      out.push(44);
+    }
+    match p.dependencies.get(i) {
+      Some(d) => {
+        out.extend(&canonical_dependency(&d));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.push(93);
+  put_member(&mut out, &"source_commit", &p.source_commit, false);
+  put_member(&mut out, &"source_repo", &p.source_repo, false);
+  out.push(125);
+  return out;
+}
+
+pub fn signing_input(p: &Payload) -> Bytes
+  intent "署名・検証の対象バイト列（文脈接頭辞 + 正規化済みペイロード）"
+  requires none
+  ensures none
+  effects none
+{
+  return concat(&lit(&context_prefix()), &canonical_payload(&p));
+}
+
+// 正規化したエンベロープ（キーは alg・key_id・payload・signature・version の順）。
+pub fn canonical_envelope(e: &Envelope) -> Bytes
+  intent "エンベロープの決定的な JSON バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.push(123);
+  put_member(&mut out, &"alg", &e.alg, true);
+  put_member(&mut out, &"key_id", &e.key_id, false);
+  out.extend(&lit(&",\"payload\":"));
+  out.extend(&canonical_payload(&e.payload));
+  put_member(&mut out, &"signature", &e.signature, false);
+  put_member(&mut out, &"version", &e.version, false);
+  out.push(125);
+  return out;
+}
+
+pub fn signature_der(e: &Envelope) -> Option<Bytes>
+  intent "署名の hex を DER のバイト列にする"
+  requires none
+  ensures none
+  effects none
+{
+  return hex_decode(&e.signature);
+}

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    # main と、作業ブランチ（claude/** など）。PR の pull_request が起動しないとき（Issue #3）にも、push で CI が走るようにする。
+    branches: [main, 'claude/**', 'agy/**', 'codex/**']
+  pull_request:
+  # 手動で起動できる（pull_request・push のイベントが届かないときの切り分けと再実行に使う）。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # Sigil 処理系の固定先（SIGIL_COMMIT）を読む。40 桁の 16 進数でなければ止める。
+      - name: Read pinned Sigil commit
+        id: pin
+        run: |
+          sha=$(tr -d '[:space:]' < SIGIL_COMMIT)
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "SIGIL_COMMIT is not a 40-hex commit: '$sha'" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: goodnasubi/sigil
+          ref: ${{ steps.pin.outputs.sha }}
+          path: sigil-src
+
+      - uses: actions/cache@v4
+        with:
+          path: sigil-src/target
+          key: sigil-target-${{ runner.os }}-${{ steps.pin.outputs.sha }}
+
+      # 固定ベクタの独立計算（署名・SHA-256）に使う。版を固定する。
+      - name: Install vector generator dependency
+        run: python3 -m pip install cryptography==50.0.2
+
+      # scripts/check.sh が、固定先のコミットの検証・ビルド・整形・検査・固定ベクタの照合・段 1 の試験（評価器とネイティブ）・変異試験を行う。
+      - name: scripts/check.sh
+        env:
+          SIGIL_SRC: ${{ github.workspace }}/sigil-src
+        run: scripts/check.sh

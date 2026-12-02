@@ -1,0 +1,184 @@
+// 成果物の証明の検証（ADR 0076 決定 2・3・4.1）。入出力を持たない純粋な部品。ファイル・時計・鍵の読み込みは呼び出し側（段 2 以降）が行い、結果を値で渡す。
+//
+// 判定の順序（先に見つかった、より重い問題を結果にする）:
+//   1. ポリシーを読む（なければ enforce。不正なら PolicyError）。
+//   2. 信頼束を読む（不正なら PolicyError）。時刻の区間がなければ（取得できない・未同期）PolicyError。失効一覧を検証する（読めない・署名不正なら PolicyError）。依存の表（ロック・許可リスト）を読む（不正なら PolicyError）。
+//      検証器全体が fail-closed。証明の有無や鍵の期限にかかわらず、warn で通りうる Unsigned・ExpiredKey・UnverifiedDependency より先に行う。
+//   3. 証明がなければ Unsigned。
+//   4. 証明を厳格に読む（上限超過・版・方式・スキーマ・値の形式の不正は InvalidSignature）。
+//   5. key_id が失効一覧にあれば RevokedKey（作成時刻にかかわらず全件拒否）。
+//   6. 信頼束に key_id がなければ InvalidSignature。署名が合わなければ InvalidSignature（ドメイン分離つきの対象バイト列）。
+//   7. 成果物の実測 SHA-256 が証明と違えば InvalidSignature（改ざん疑い）。
+//   8. 鍵の用途が ci-build・release でなければ InvalidSignature（policy-sign の鍵で成果物は署名できない）。
+//   9. 鍵の有効期間に誤差区間の全体が収まらなければ ExpiredKey（`not_before <= 下端` かつ `上端 <= not_after`）。
+//  10. 依存を許可表・ロック表・実測のハッシュと照合し、適合しなければ UnverifiedDependency。
+//  11. すべて適合すれば Verified。
+// 詳細な理由の番号（Outcome.reason）: PolicyError 11 ポリシー・12 信頼束・13 時刻なし・14 失効一覧・15 依存の表、InvalidSignature 21〜25 証明の解析（envelope_error_code + 20）・
+// 30 未知の鍵・31 署名不一致・32 成果物のダイジェスト不一致・33 用途の不一致、ExpiredKey 40、UnverifiedDependency 51〜55（依存の失敗の番号 + 50）、RevokedKey 60。
+
+module forge.verify
+  targets server
+  trust none
+
+use forge.deps.MeasuredDep;
+use forge.deps.check_dependencies;
+use forge.deps.parse_allowlist;
+use forge.deps.parse_lock;
+use forge.envelope.envelope_error_code;
+use forge.envelope.parse_envelope;
+use forge.envelope.signing_input;
+use forge.keys.TimeInterval;
+use forge.keys.find_key;
+use forge.keys.is_revoked;
+use forge.keys.parse_revocations;
+use forge.keys.parse_trust_bundle;
+use forge.keys.time_interval;
+use forge.keys.within;
+use forge.policy.Action;
+use forge.policy.Mode;
+use forge.policy.Policy;
+use forge.policy.Verdict;
+use forge.policy.decide;
+use forge.policy.effective_mode;
+use forge.policy.enforce_policy;
+use forge.policy.parse_policy;
+use forge.sign.verify_message;
+
+pub struct Outcome {
+  verdict: Verdict,
+  reason: Int,
+  mode: Mode,
+  // warn の期限が切れて、自動的に enforce へ切り替わったか（WARN を記録する）。
+  warn_expired: Bool,
+  action: Action,
+  // 使った鍵（証明を読めたときだけ。そうでなければ空）。
+  key_id: String,
+  // 依存の失敗があった依存名（なければ空）。
+  dep_name: String,
+}
+
+// 検証の途中で見つかった問題（判定・理由・使った鍵・依存名）。finish が、ポリシーのモードと動作を足して Outcome にする。
+struct Fail {
+  verdict: Verdict,
+  reason: Int,
+  key_id: String,
+  dep_name: String,
+}
+
+fn fail(v: Verdict, reason: Int, key_id: String, dep_name: String) -> Fail
+  intent "途中の問題を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Fail { verdict: v, reason: reason, key_id: key_id, dep_name: dep_name };
+}
+
+fn finish(f: Fail, policy: &Policy, time: &Option<TimeInterval>) -> Outcome
+  intent "判定からモードを求めて、動作を決め、結果にまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  let (mode, expired) = effective_mode(&policy, &time);
+  let action = decide(&f.verdict, &mode);
+  return Outcome { verdict: f.verdict, reason: f.reason, mode: mode, warn_expired: expired, action: action, key_id: f.key_id, dep_name: f.dep_name };
+}
+
+pub fn verify(envelope: &Option<Bytes>, actual_sha256: &String, trust_bundle: &Bytes, revocations: &Bytes, time: &Option<TimeInterval>, dep_lock: &Bytes, dep_allowlist: &Bytes, measured: &List<MeasuredDep>, policy_file: &Option<Bytes>) -> Outcome
+  intent "成果物の証明を検証し、分類・動作・理由を返す（決定 2・3・4.1。時刻がなければ成功させない）"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. ポリシー（不正なら PolicyError。モードは enforce）。
+  return match policy_of(&policy_file) {
+    Ok(p) => verify_with(&p, &envelope, &actual_sha256, &trust_bundle, &revocations, &time, &dep_lock, &dep_allowlist, &measured),
+    Err(e) => finish(e, &enforce_policy(), &time),
+  };
+}
+
+fn verify_with(policy: &Policy, envelope: &Option<Bytes>, actual_sha256: &String, trust_bundle: &Bytes, revocations: &Bytes, time: &Option<TimeInterval>, dep_lock: &Bytes, dep_allowlist: &Bytes, measured: &List<MeasuredDep>) -> Outcome
+  intent "読んだポリシーの下で、証明を検証し、結果にまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  return match run(&envelope, &actual_sha256, &trust_bundle, &revocations, &time, &dep_lock, &dep_allowlist, &measured) {
+    Ok(f) => finish(f, &policy, &time),
+    Err(f) => finish(f, &policy, &time),
+  };
+}
+
+fn policy_of(policy_file: &Option<Bytes>) -> Result<Policy, Fail>
+  intent "ポリシーを読む（なければ enforce。不正なら PolicyError）"
+  requires none
+  ensures none
+  effects none
+{
+  return match policy_file {
+    Some(data) => parse_policy(&data).map_err(|e| fail(Verdict.PolicyError, 11, "", "")),
+    None => Ok(enforce_policy()),
+  };
+}
+
+// 本体。Ok も Err も「判定」を表す（Ok は Verified、Err は最初に見つかった問題）。? で早期に抜ける。
+fn run(envelope: &Option<Bytes>, actual_sha256: &String, trust_bundle: &Bytes, revocations: &Bytes, time: &Option<TimeInterval>, dep_lock: &Bytes, dep_allowlist: &Bytes, measured: &List<MeasuredDep>) -> Result<Fail, Fail>
+  intent "証明の検証の本体（信頼束・時刻・失効一覧・依存の表・証明の有無・署名・ダイジェスト・用途・期限・依存の照合の順）"
+  requires none
+  ensures none
+  effects none
+{
+  // 2. 信頼束・時刻・失効一覧・依存の表（証明の有無にかかわらず先に検証する。壊れていれば全体が fail-closed）。
+  let bundle = parse_trust_bundle(&trust_bundle).map_err(|e| fail(Verdict.PolicyError, 12, "", ""))?;
+  let iv = time_of(&time).ok_or(fail(Verdict.PolicyError, 13, "", ""))?;
+  let revs = parse_revocations(&revocations, &bundle, &iv).map_err(|e| fail(Verdict.PolicyError, 14, "", ""))?;
+  let lock = parse_lock(&dep_lock).map_err(|e| fail(Verdict.PolicyError, 15, "", ""))?;
+  let allow = parse_allowlist(&dep_allowlist).map_err(|e| fail(Verdict.PolicyError, 15, "", ""))?;
+  // 3. 証明がない。
+  let env_bytes = envelope.clone().ok_or(fail(Verdict.Unsigned, 0, "", ""))?;
+  // 4. 証明の解析。
+  let env = parse_envelope(&env_bytes).map_err(|e| fail(Verdict.InvalidSignature, 20 + envelope_error_code(&e), "", ""))?;
+  let kid = env.key_id.clone();
+  // 5. 失効。
+  if is_revoked(&revs, &env.key_id) {
+    return Err(fail(Verdict.RevokedKey, 60, kid, ""));
+  }
+  // 6. 鍵と署名。
+  let entry = find_key(&bundle, &env.key_id).ok_or(fail(Verdict.InvalidSignature, 30, kid.clone(), ""))?;
+  if !verify_message(&entry.public_key, &signing_input(&env.payload), &env.signature) {
+    return Err(fail(Verdict.InvalidSignature, 31, kid, ""));
+  }
+  // 7. 成果物のダイジェスト。
+  if env.payload.artifact_sha256 != actual_sha256.clone() {
+    return Err(fail(Verdict.InvalidSignature, 32, kid, ""));
+  }
+  // 8. 用途。
+  if entry.scope != "ci-build" && entry.scope != "release" {
+    return Err(fail(Verdict.InvalidSignature, 33, kid, ""));
+  }
+  // 9. 有効期間（誤差区間の全体）。
+  if !within(&iv, entry.not_before, entry.not_after) {
+    return Err(fail(Verdict.ExpiredKey, 40, kid, ""));
+  }
+  // 10. 依存の照合。
+  match check_dependencies(&env.payload.dependencies, &lock, &allow, &measured) {
+    Some(f) => {
+      return Err(fail(Verdict.UnverifiedDependency, 50 + f.code, kid, f.name.clone()));
+    }
+    None => {}
+  }
+  return Ok(fail(Verdict.Verified, 0, kid, ""));
+}
+
+fn time_of(time: &Option<TimeInterval>) -> Option<TimeInterval>
+  intent "時刻の区間の複製（なければ None）"
+  requires none
+  ensures none
+  effects none
+{
+  return match time {
+    Some(t) => time_interval(t.lower_secs + 0, t.upper_secs + 0),
+    None => None,
+  };
+}
