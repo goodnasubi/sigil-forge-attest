@@ -235,6 +235,7 @@ case("lock hash differs from attested", E(P, CI), "UnverifiedDependency", 53, lo
 case("measured hash differs", E(P, CI), "UnverifiedDependency", 54, measured="%s:%s,%s:%s" % (DEP1["name"], sha(b"tampered"), DEP2["name"], DEP2["sha256"]))
 case("measured missing", E(P, CI), "UnverifiedDependency", 54, measured="%s:%s" % (DEP2["name"], DEP2["sha256"]))
 case("lock entry not declared in attestation", E(payload(dependencies=[dict(DEP1)]), CI), "UnverifiedDependency", 55, measured="%s:%s" % (DEP1["name"], DEP1["sha256"]))
+case("measured dependency absent from attestation and lock", E(payload(dependencies=[]), CI), "UnverifiedDependency", 56, lock=canon({"version": "v1", "entries": []}), allow=canon({"version": "v1", "entries": []}), measured="evil:" + sha(b"x"))
 case("allowlist malformed", E(P, CI), "PolicyError", 15, allow=b"[]")
 case("lock malformed", E(P, CI), "PolicyError", 15, lock=canon({"version": "v1", "entries": [{"name": "x"}]}))
 # ポリシー（enforce / warn）
@@ -252,6 +253,9 @@ case("warn expires: upper == expires_at becomes enforce", None, "Unsigned", 0, p
 case("warn active: upper == expires_at - 1", None, "Unsigned", 0, pol=warn, iv=(W_EXP - 5, W_EXP - 1), warn_active=True)
 case("warn expired long ago", None, "Unsigned", 0, pol=warn, iv=(W_EXP + 100 * DAY, W_EXP + 100 * DAY + 1), warn_expired=True)
 case("warn with time unavailable becomes enforce", None, "Unsigned", 0, pol=warn, iv=None)
+case("warn declared in the future is not active", None, "Unsigned", 0, pol=pol_warn(T + 10 * DAY, T + 20 * DAY))
+case("warn active when lower == declared_at", None, "Unsigned", 0, pol=pol_warn(T, T + DAY), iv=(T, T + 1), warn_active=True)
+case("warn inactive when lower == declared_at - 1", None, "Unsigned", 0, pol=pol_warn(T + 1, T + DAY), iv=(T, T + 1))
 case("warn window exactly 90 days", None, "Unsigned", 0, pol=pol_warn(T, T + 90 * DAY), warn_active=True)
 case("warn window 90 days + 1 s is a policy error", None, "PolicyError", 11, pol=pol_warn(T, T + 90 * DAY + 1))
 case("warn missing reason is a policy error", None, "PolicyError", 11, pol=canon({"version": "v1", "mode": "warn", "declared_at": T, "expires_at": T + DAY}))

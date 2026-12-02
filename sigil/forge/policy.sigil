@@ -167,7 +167,7 @@ pub fn parse_policy(data: &Bytes) -> Result<Policy, Int>
   return warn_policy(declared, expires).ok_or(3);
 }
 
-// 実効の執行モード。warn は、時刻の区間全体が期限（expires_at）より前のときだけ有効。期限を過ぎた・時刻を取得できないときは enforce（fail-closed）。
+// 実効の執行モード。warn は、時刻の区間全体が [declared_at, expires_at) に入るときだけ有効（宣言の前も、期限の後も enforce）。期限を過ぎた・時刻を取得できないときは enforce（fail-closed）。
 // 2 つ目の値は、期限切れで自動的に enforce へ切り替わったか（WARN を記録する契機）。
 pub fn effective_mode(p: &Policy, time: &Option<TimeInterval>) -> (Mode, Bool)
   intent "ポリシーの実効のモードを返す（期限切れの warn は enforce へ切り替え、切り替えたかも返す）"
@@ -186,6 +186,10 @@ pub fn effective_mode(p: &Policy, time: &Option<TimeInterval>) -> (Mode, Bool)
       return (Mode.Enforce, false);
     }
     Some(iv) => {
+      // 宣言の時刻に区間の下端が達する前（未来の declared_at）は、warn を有効にしない（90 日の窓の外で通過させない）。
+      if iv.lower_secs < p.declared_at {
+        return (Mode.Enforce, false);
+      }
       if iv.upper_secs < p.expires_at {
         return (Mode.Warn, false);
       }

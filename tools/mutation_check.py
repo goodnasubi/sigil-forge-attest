@@ -56,6 +56,8 @@ MUTATIONS = [
     ("forge/policy.sigil", "Verdict.InvalidSignature => {\n      return Action.Block;", "Verdict.InvalidSignature => {\n      return Action.Pass;", "署名不正は warn でも遮断する"),
     ("forge/policy.sigil", "Verdict.PolicyError => {\n      return Action.Block;", "Verdict.PolicyError => {\n      return Action.Pass;", "ポリシーの不備は warn でも遮断する"),
     ("forge/policy.sigil", "    None => {\n      return (Mode.Enforce, false);\n    }\n    Some(iv) => {", "    None => {\n      return (Mode.Warn, false);\n    }\n    Some(iv) => {", "時刻を取得できないときは warn を有効にしない"),
+    ("forge/policy.sigil", "if iv.lower_secs < p.declared_at {", "if iv.lower_secs < p.declared_at - 1 {", "warn は declared_at より前には有効にしない"),
+    ("forge/deps.sigil", "if !declared(&deps, &e.name) {\n          return Some(DepFailure { code: 6,", "if false && !declared(&deps, &e.name) {\n          return Some(DepFailure { code: 6,", "実測した依存が証明にないものを拒否する"),
     ("forge/policy.sigil", "Mode.Warn => Action.PassWarn,", "Mode.Warn => Action.Pass,", "warn の通過は警告つき"),
     ("forge/verify.sigil", "if env.payload.artifact_sha256 != actual_sha256.clone() {", "if false {", "成果物のダイジェストの照合"),
     ("forge/verify.sigil", "if entry.scope != \"ci-build\" && entry.scope != \"release\" {", "if false {", "鍵の用途（成果物は ci-build・release の鍵だけ）"),

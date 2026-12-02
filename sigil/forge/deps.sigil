@@ -313,7 +313,7 @@ pub fn is_allowed(a: &Allowlist, d: &Dependency) -> Bool
 }
 
 // 失敗の種類: 1 許可表にない（名前・取得元・ピン留めのどれかが合わない）、2 ロック表にない、3 ロック表のハッシュと証明のハッシュが違う、
-// 4 実測がない・実測のハッシュと証明のハッシュが違う、5 ロック表にあるが証明にない（宣言漏れ）。
+// 4 実測がない・実測のハッシュと証明のハッシュが違う、5 ロック表にあるが証明にない（宣言漏れ）、6 実測した依存が証明にない（宣言のない依存が実際に存在する）。
 pub struct DepFailure {
   code: Int,
   name: String,
@@ -432,6 +432,19 @@ pub fn check_dependencies(deps: &List<Dependency>, lock: &LockTable, allow: &All
       None => {}
     }
     k = k + 1;
+  }
+  // 実測した依存のうち、証明に載っていないもの（許可表・ロック表のどちらにも宣言がない依存が、実際には存在する）。
+  let mut m = 0;
+  while m < measured.len() {
+    match measured.get(m) {
+      Some(e) => {
+        if !declared(&deps, &e.name) {
+          return Some(DepFailure { code: 6, name: e.name.clone() });
+        }
+      }
+      None => {}
+    }
+    m = m + 1;
   }
   return None;
 }
