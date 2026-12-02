@@ -63,6 +63,7 @@ MUTATIONS = [
     ("forge/verify.sigil", "if env.payload.artifact_sha256 != actual_sha256.clone() {", "if false {", "成果物のダイジェストの照合"),
     ("forge/verify.sigil", "if entry.scope != \"ci-build\" && entry.scope != \"release\" {", "if false {", "鍵の用途（成果物は ci-build・release の鍵だけ）"),
     ("forge/verify.sigil", "if !within(&iv, entry.not_before, entry.not_after) {", "if false && !within(&iv, entry.not_before, entry.not_after) {", "鍵の有効期間（ExpiredKey）"),
+    ("forge/verify.sigil", "  // 9. 依存の表（", "  if !within(&iv, entry.not_before, entry.not_after) {\n    return Err(fail(Verdict.ExpiredKey, 40, kid, \"\"));\n  }\n  // 9. 依存の表（", "依存の表は ExpiredKey の前に読む（壊れた表を期限切れの鍵が隠さない）"),
     ("forge/verify.sigil", "if is_revoked(&revs, &env.key_id) {", "if false && is_revoked(&revs, &env.key_id) {", "失効鍵の署名は全件拒否する"),
     ("forge/verify.sigil", "if !verify_message(&entry.public_key, &signing_input(&env.payload), &env.signature) {", "if false && !verify_message(&entry.public_key, &signing_input(&env.payload), &env.signature) {", "署名の検証"),
     ("forge/verify.sigil", "Verdict.PolicyError, 13,", "Verdict.PolicyError, 99,", "時刻がなければ成功させない（PolicyError 13）"),
