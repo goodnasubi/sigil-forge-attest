@@ -2,17 +2,17 @@
 //
 // 判定の順序（先に見つかった、より重い問題を結果にする）:
 //   1. ポリシーを読む（なければ enforce。不正なら PolicyError）。
-//   2. 信頼束を読む（不正なら PolicyError）。時刻の区間がなければ（取得できない・未同期）PolicyError。失効一覧を検証する（読めない・署名不正なら PolicyError。検証器全体が fail-closed。証明の有無にかかわらず先に行う）。
+//   2. 信頼束を読む（不正なら PolicyError）。時刻の区間がなければ（取得できない・未同期）PolicyError。失効一覧を検証する（読めない・署名不正なら PolicyError）。依存の表（ロック・許可リスト）を読む（不正なら PolicyError）。
+//      検証器全体が fail-closed。証明の有無や鍵の期限にかかわらず、warn で通りうる Unsigned・ExpiredKey・UnverifiedDependency より先に行う。
 //   3. 証明がなければ Unsigned。
 //   4. 証明を厳格に読む（上限超過・版・方式・スキーマ・値の形式の不正は InvalidSignature）。
 //   5. key_id が失効一覧にあれば RevokedKey（作成時刻にかかわらず全件拒否）。
 //   6. 信頼束に key_id がなければ InvalidSignature。署名が合わなければ InvalidSignature（ドメイン分離つきの対象バイト列）。
 //   7. 成果物の実測 SHA-256 が証明と違えば InvalidSignature（改ざん疑い）。
 //   8. 鍵の用途が ci-build・release でなければ InvalidSignature（policy-sign の鍵で成果物は署名できない）。
-//   9. 依存の表（ロック・許可リスト）を読む（不正なら PolicyError。warn で通りうる ExpiredKey より前に読む）。
-//  10. 鍵の有効期間に誤差区間の全体が収まらなければ ExpiredKey（`not_before <= 下端` かつ `上端 <= not_after`）。
-//  11. 依存を許可表・ロック表・実測のハッシュと照合し、適合しなければ UnverifiedDependency。
-//  12. すべて適合すれば Verified。
+//   9. 鍵の有効期間に誤差区間の全体が収まらなければ ExpiredKey（`not_before <= 下端` かつ `上端 <= not_after`）。
+//  10. 依存を許可表・ロック表・実測のハッシュと照合し、適合しなければ UnverifiedDependency。
+//  11. すべて適合すれば Verified。
 // 詳細な理由の番号（Outcome.reason）: PolicyError 11 ポリシー・12 信頼束・13 時刻なし・14 失効一覧・15 依存の表、InvalidSignature 21〜25 証明の解析（envelope_error_code + 20）・
 // 30 未知の鍵・31 署名不一致・32 成果物のダイジェスト不一致・33 用途の不一致、ExpiredKey 40、UnverifiedDependency 51〜55（依存の失敗の番号 + 50）、RevokedKey 60。
 
@@ -124,15 +124,17 @@ fn policy_of(policy_file: &Option<Bytes>) -> Result<Policy, Fail>
 
 // 本体。Ok も Err も「判定」を表す（Ok は Verified、Err は最初に見つかった問題）。? で早期に抜ける。
 fn run(envelope: &Option<Bytes>, actual_sha256: &String, trust_bundle: &Bytes, revocations: &Bytes, time: &Option<TimeInterval>, dep_lock: &Bytes, dep_allowlist: &Bytes, measured: &List<MeasuredDep>) -> Result<Fail, Fail>
-  intent "証明の検証の本体（信頼束・時刻・失効一覧・証明の有無・署名・ダイジェスト・用途・依存の表・期限・依存の照合の順）"
+  intent "証明の検証の本体（信頼束・時刻・失効一覧・依存の表・証明の有無・署名・ダイジェスト・用途・期限・依存の照合の順）"
   requires none
   ensures none
   effects none
 {
-  // 2. 信頼束・時刻・失効一覧（証明の有無にかかわらず先に検証する。壊れていれば全体が fail-closed）。
+  // 2. 信頼束・時刻・失効一覧・依存の表（証明の有無にかかわらず先に検証する。壊れていれば全体が fail-closed）。
   let bundle = parse_trust_bundle(&trust_bundle).map_err(|e| fail(Verdict.PolicyError, 12, "", ""))?;
   let iv = time_of(&time).ok_or(fail(Verdict.PolicyError, 13, "", ""))?;
   let revs = parse_revocations(&revocations, &bundle, &iv).map_err(|e| fail(Verdict.PolicyError, 14, "", ""))?;
+  let lock = parse_lock(&dep_lock).map_err(|e| fail(Verdict.PolicyError, 15, "", ""))?;
+  let allow = parse_allowlist(&dep_allowlist).map_err(|e| fail(Verdict.PolicyError, 15, "", ""))?;
   // 3. 証明がない。
   let env_bytes = envelope.clone().ok_or(fail(Verdict.Unsigned, 0, "", ""))?;
   // 4. 証明の解析。
@@ -155,14 +157,11 @@ fn run(envelope: &Option<Bytes>, actual_sha256: &String, trust_bundle: &Bytes, r
   if entry.scope != "ci-build" && entry.scope != "release" {
     return Err(fail(Verdict.InvalidSignature, 33, kid, ""));
   }
-  // 9. 依存の表（ロック・許可リスト）。warn で通りうる ExpiredKey の前に読む（壊れた表を期限切れの鍵が隠さない。fail-closed）。
-  let lock = parse_lock(&dep_lock).map_err(|e| fail(Verdict.PolicyError, 15, kid.clone(), ""))?;
-  let allow = parse_allowlist(&dep_allowlist).map_err(|e| fail(Verdict.PolicyError, 15, kid.clone(), ""))?;
-  // 10. 有効期間（誤差区間の全体）。
+  // 9. 有効期間（誤差区間の全体）。
   if !within(&iv, entry.not_before, entry.not_after) {
     return Err(fail(Verdict.ExpiredKey, 40, kid, ""));
   }
-  // 11. 依存の照合。
+  // 10. 依存の照合。
   match check_dependencies(&env.payload.dependencies, &lock, &allow, &measured) {
     Some(f) => {
       return Err(fail(Verdict.UnverifiedDependency, 50 + f.code, kid, f.name.clone()));
