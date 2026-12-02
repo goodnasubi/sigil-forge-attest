@@ -236,6 +236,9 @@ case("measured hash differs", E(P, CI), "UnverifiedDependency", 54, measured="%s
 case("measured missing", E(P, CI), "UnverifiedDependency", 54, measured="%s:%s" % (DEP2["name"], DEP2["sha256"]))
 case("lock entry not declared in attestation", E(payload(dependencies=[dict(DEP1)]), CI), "UnverifiedDependency", 55, measured="%s:%s" % (DEP1["name"], DEP1["sha256"]))
 case("measured dependency absent from attestation and lock", E(payload(dependencies=[]), CI), "UnverifiedDependency", 56, lock=canon({"version": "v1", "entries": []}), allow=canon({"version": "v1", "entries": []}), measured="evil:" + sha(b"x"))
+case("measured dependency duplicated with a conflicting hash", E(P, CI), "UnverifiedDependency", 57, measured=MEASURED + ",%s:%s" % (DEP1["name"], sha(b"tampered")))
+case("measured dependency duplicated (conflicting hash listed first)", E(P, CI), "UnverifiedDependency", 54, measured="%s:%s,%s:%s,%s:%s" % (DEP1["name"], sha(b"tampered"), DEP1["name"], DEP1["sha256"], DEP2["name"], DEP2["sha256"]))
+case("measured dependency duplicated with the same hash", E(P, CI), "UnverifiedDependency", 57, measured=MEASURED + ",%s:%s" % (DEP2["name"], DEP2["sha256"]))
 case("allowlist malformed", E(P, CI), "PolicyError", 15, allow=b"[]")
 case("lock malformed", E(P, CI), "PolicyError", 15, lock=canon({"version": "v1", "entries": [{"name": "x"}]}))
 # ポリシー（enforce / warn）

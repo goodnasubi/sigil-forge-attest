@@ -313,7 +313,7 @@ pub fn is_allowed(a: &Allowlist, d: &Dependency) -> Bool
 }
 
 // 失敗の種類: 1 許可表にない（名前・取得元・ピン留めのどれかが合わない）、2 ロック表にない、3 ロック表のハッシュと証明のハッシュが違う、
-// 4 実測がない・実測のハッシュと証明のハッシュが違う、5 ロック表にあるが証明にない（宣言漏れ）、6 実測した依存が証明にない（宣言のない依存が実際に存在する）。
+// 4 実測がない・実測のハッシュと証明のハッシュが違う、5 ロック表にあるが証明にない（宣言漏れ）、6 実測した依存が証明にない（宣言のない依存が実際に存在する）、7 同じ名前の実測が複数ある（先頭だけが照合され、後の食い違いが見逃されるため、同じハッシュでも拒否する）。
 pub struct DepFailure {
   code: Int,
   name: String,
@@ -441,10 +441,36 @@ pub fn check_dependencies(deps: &List<Dependency>, lock: &LockTable, allow: &All
         if !declared(&deps, &e.name) {
           return Some(DepFailure { code: 6, name: e.name.clone() });
         }
+        // 同じ名前の実測が複数あると、先頭の 1 件だけが照合され、後の食い違う実測が見逃される。重複は（同じハッシュでも）拒否する。
+        if measured_count(&measured, &e.name) > 1 {
+          return Some(DepFailure { code: 7, name: e.name.clone() });
+        }
       }
       None => {}
     }
     m = m + 1;
   }
   return None;
+}
+
+fn measured_count(m: &List<MeasuredDep>, name: &String) -> Int
+  intent "実測した依存に name が何件あるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  let mut i = 0;
+  while i < m.len() {
+    match m.get(i) {
+      Some(e) => {
+        if e.name == name.clone() {
+          n = n + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return n;
 }

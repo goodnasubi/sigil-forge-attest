@@ -44,6 +44,6 @@ scripts/check.sh            # SIGIL_SRC=<sigil のチェックアウト> で場�
 
 `scripts/check.sh` は、固定先の確認、整形・検査、固定ベクタの照合、試験（評価器とネイティブ）、変異試験を行う。CI（`.github/workflows/ci.yml`）も同じスクリプトを実行する。
 
-- **固定ベクタ**（`sigil/forgetest/vectors.sigil`）は、Sigil の実装とは独立に Python（`tools/gen_vectors.py`。hashlib と cryptography）が計算し、手で編集しない。正規化 JSON・署名の対象・署名（RFC 6979 の決定的な署名。Sigil の出力とバイト単位で一致する）・`key_id`・暦と、正常・改ざん・失効・期限・時刻・依存・ポリシーの各場面（82 件）を含む。`python3 tools/gen_vectors.py --check` で、コミットしたファイルが生成器の出力と一致することを確かめる。
+- **固定ベクタ**（`sigil/forgetest/vectors.sigil`）は、Sigil の実装とは独立に Python（`tools/gen_vectors.py`。hashlib と cryptography）が計算し、手で編集しない。正規化 JSON・署名の対象・署名（RFC 6979 の決定的な署名。Sigil の出力とバイト単位で一致する）・`key_id`・暦と、正常・改ざん・失効・期限・時刻・依存・ポリシーの各場面（86 件）を含む。`python3 tools/gen_vectors.py --check` で、コミットしたファイルが生成器の出力と一致することを確かめる。
 - **試験**（`sigil/forgetest/coretest.sigil`）は、固定ベクタに加えて、入力サイズ・件数の上限の境界（証明 256 KiB・依存 1,024 件・信頼束 512 KiB/256 鍵・失効一覧 1,024 件・表 512 KiB/1,024 件）、検証結果 7 分類と 3 つの動作の網羅、判定表（7 分類 × `warn`・`enforce`）、`warn` の 90 日と期限切れの自動 `enforce`、UTC 誤差区間の境界、取得元の接頭辞の境界を確かめる。落ちたときは「グループ × 10000 + 項目」を返す。
 - **変異試験**（`tools/mutation_check.py`）は、実装を意図的に壊して、そのたびに試験が落ちることを確かめる（試験の検出力）。

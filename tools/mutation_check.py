@@ -49,6 +49,7 @@ MUTATIONS = [
     ("forge/deps.sigil", "if !is_allowed(&allow, &d) {", "if false {", "許可表にない依存を拒否する"),
     ("forge/deps.sigil", "if h != d.sha256 {\n              return Some(DepFailure { code: 3,", "if false {\n              return Some(DepFailure { code: 3,", "ロック表のハッシュと証明のハッシュの完全一致"),
     ("forge/deps.sigil", "if !declared(&deps, &e.name) {", "if false {", "ロック表にあって証明にない依存（宣言漏れ）を拒否する"),
+    ("forge/deps.sigil", "if measured_count(&measured, &e.name) > 1 {", "if measured_count(&measured, &e.name) > 2 {", "同じ名前の実測が複数あれば拒否する"),
     ("forge/deps.sigil", "if h != d.sha256 {\n              return Some(DepFailure { code: 4,", "if false {\n              return Some(DepFailure { code: 4,", "実測のハッシュと証明のハッシュの完全一致"),
     ("forge/policy.sigil", "if iv.upper_secs < p.expires_at {", "if iv.upper_secs <= p.expires_at {", "warn の期限（上端が期限に達したら enforce）"),
     ("forge/policy.sigil", "expires_at - declared_at > max_warn_window_secs()", "expires_at - declared_at >= max_warn_window_secs()", "warn は 90 日ちょうどまで"),
