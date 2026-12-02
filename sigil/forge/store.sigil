@@ -1,0 +1,299 @@
+// ファイルの境界（ADR 0076 決定 2.2・決定 7 の段 2）。鍵・成果物・入力表・出力の読み書きは、すべてこのモジュールを通す。
+//
+//   - どのファイルも、親ディレクトリを `Dir` で開き、そこから `follow_symlinks(false)` で開く（末尾が symlink のファイルは開けない。途中の symlink も `Dir` が拒否する）。
+//   - 秘密鍵は、通常ファイルで、権限の下位 6 ビット（`0o077`＝グループ・その他）がすべて 0 のものだけを読む。読んだバイト列はただちに `Secret` に移し、
+//     `EcdsaP256PrivateKey` が消費する。ログ・エラー・標準出力には、鍵の中身もその一部も出さない（エラーは番号だけ）。
+//   - 成果物の SHA-256 は、固定の大きさのチャンクで読みながら計算する（全体をメモリに載せない）。大きさには有限の上限がある。
+//   - 出力は、`create_new` で排他的に作る（既存のファイルや symlink の上書き・追従はしない）。
+
+module forge.store
+  targets server
+  trust none
+
+use forge.codec.hex_encode;
+
+// エラーの番号（Err の中身）。
+//   1 開けない（なし・symlink・権限・パスの不正） 2 鍵の権限が緩い（0o077） 3 通常のファイルでない
+//   4 大きさが上限を超える 5 鍵の中身が不正（32 バイトの生のスカラーでない） 6 読み取りの失敗 7 書き込みの失敗（既存を含む）
+pub fn err_open() -> Int
+  intent "開けない"
+  requires none
+  ensures none
+  effects none
+{
+  return 1;
+}
+
+pub fn err_mode() -> Int
+  intent "鍵の権限が緩い"
+  requires none
+  ensures none
+  effects none
+{
+  return 2;
+}
+
+pub fn err_kind() -> Int
+  intent "通常のファイルでない"
+  requires none
+  ensures none
+  effects none
+{
+  return 3;
+}
+
+pub fn err_size() -> Int
+  intent "大きさが上限を超える"
+  requires none
+  ensures none
+  effects none
+{
+  return 4;
+}
+
+pub fn err_key() -> Int
+  intent "鍵の中身が不正"
+  requires none
+  ensures none
+  effects none
+{
+  return 5;
+}
+
+pub fn err_read() -> Int
+  intent "読み取りの失敗"
+  requires none
+  ensures none
+  effects none
+{
+  return 6;
+}
+
+pub fn err_write() -> Int
+  intent "書き込みの失敗"
+  requires none
+  ensures none
+  effects none
+{
+  return 7;
+}
+
+// チャンクの大きさ（64 KiB）。
+pub fn chunk_bytes() -> Int
+  intent "SHA-256 を計算するときの 1 回の読み取りの大きさ"
+  requires none
+  ensures none
+  effects none
+{
+  return 65536;
+}
+
+// 成果物の大きさの上限（4 GiB）。
+pub fn max_artifact_bytes() -> Int
+  intent "ハッシュを計算する成果物の大きさの上限"
+  requires none
+  ensures none
+  effects none
+{
+  return 4294967296;
+}
+
+// 秘密鍵ファイルの大きさ（32 バイトの生のスカラーだけ）。
+pub fn key_file_bytes() -> Int
+  intent "秘密鍵ファイルの大きさ"
+  requires none
+  ensures none
+  effects none
+{
+  return 32;
+}
+
+// 鍵の権限の判定。下位 6 ビット（0o077）が 1 つでも立っていれば緩い。
+pub fn mode_too_open(mode: Int) -> Bool
+  intent "権限のビット列のうち、グループ・その他の権限（0o077）が 1 つでも立っているか"
+  requires mode >= 0
+  ensures none
+  effects none
+{
+  return mode % 64 != 0;
+}
+
+fn dir_of(p: &Path) -> Path
+  intent "ファイルの親ディレクトリ（親がない相対パスは .）"
+  requires none
+  ensures none
+  effects none
+{
+  let parent = p.parent().unwrap_or(Path.new(&"."));
+  return match parent.is_empty() {
+    true => Path.new(&"."),
+    false => parent,
+  };
+}
+
+fn open_with(path: &String, opts: &OpenOptions, create: Bool) -> Result<File, Int>
+  intent "親ディレクトリを Dir で開き、そこから（symlink を追わずに）ファイルを開く・作る"
+  requires none
+  ensures none
+  effects fs
+{
+  let p = Path.new(&path);
+  let name = p.file_name().ok_or(err_open())?;
+  let d = fs.open_dir(&dir_of(&p)).map_err(|e| err_open())?;
+  let sub = Path.new(&name);
+  let r = match create {
+    true => d.create_file(&sub),
+    false => d.open_file(&sub, &opts),
+  };
+  let _ = d.close();
+  return r.map_err(|e| err_open());
+}
+
+fn open_read(path: &String) -> Result<File, Int>
+  intent "読み取り専用で、symlink を追わずに開く"
+  requires none
+  ensures none
+  effects fs
+{
+  let ro = fs.open_options().read(true).follow_symlinks(false);
+  return open_with(&path, &ro, false);
+}
+
+fn zero_buffer(n: Int) -> Bytes
+  intent "n バイトの 0 で満たしたバッファ"
+  requires n >= 0
+  ensures none
+  effects none
+{
+  let mut b = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    b.push(0);
+    i = i + 1;
+  }
+  return b;
+}
+
+// 通常のファイルの大きさを得る（通常でなければ 3）。
+fn regular_size(f: &File) -> Result<Int, Int>
+  intent "通常のファイルの大きさ（通常のファイルでないものは err_kind）"
+  requires none
+  ensures none
+  effects fs
+{
+  let m = f.mode().map_err(|e| err_kind())?;
+  if m < 0 {
+    return Err(err_kind());
+  }
+  return f.byte_len().map_err(|e| err_read());
+}
+
+// 入力ファイル（信頼束・失効一覧・表・ポリシー・証明）を、上限つきで読む。
+pub fn read_limited(path: &String, limit: Int) -> Result<Bytes, Int>
+  intent "上限つきで、ファイルの全体を読む（上限を超えるものは err_size）"
+  requires limit >= 0
+  ensures none
+  effects fs
+{
+  let f = open_read(&path)?;
+  let size = regular_size(&f)?;
+  if size > limit {
+    let _ = f.close();
+    return Err(err_size());
+  }
+  let mut buf = zero_buffer(size);
+  if size > 0 {
+    let n = f.read_at(&mut buf, 0).map_err(|e| err_read())?;
+    if n != size {
+      let _ = f.close();
+      return Err(err_read());
+    }
+  }
+  let _ = f.close();
+  return Ok(buf);
+}
+
+// 秘密鍵を読む。権限が緩い・通常のファイルでない・大きさが違う・スカラーとして不正、のどれでも拒否する。
+pub fn load_private_key(path: &String) -> Result<EcdsaP256PrivateKey, Int>
+  intent "秘密鍵（32 バイトの生のスカラー）を、権限（0o077 拒否）と symlink を確かめて読み、Secret 経由で取り込む"
+  requires none
+  ensures none
+  effects fs
+{
+  let f = open_read(&path)?;
+  let mode = f.mode().map_err(|e| err_kind())?;
+  if mode_too_open(mode) {
+    let _ = f.close();
+    return Err(err_mode());
+  }
+  let size = f.byte_len().map_err(|e| err_read())?;
+  if size != key_file_bytes() {
+    let _ = f.close();
+    return Err(err_key());
+  }
+  let mut scalar = zero_buffer(key_file_bytes());
+  let n = f.read_at(&mut scalar, 0).map_err(|e| err_read())?;
+  let _ = f.close();
+  let secret = Secret.from_bytes(scalar);
+  if n != key_file_bytes() {
+    return Err(err_read());
+  }
+  return EcdsaP256PrivateKey.from_secret(secret).map_err(|e| err_key());
+}
+
+// 成果物の SHA-256 を、チャンクごとに読んで計算する。結果は（小文字 hex、バイト数）。
+pub fn sha256_file_chunked(path: &String, chunk: Int) -> Result<(String, Int), Int>
+  intent "成果物を chunk バイトずつ読んで SHA-256 を計算する（全体をメモリに載せない）"
+  requires chunk > 0
+  ensures none
+  effects fs
+{
+  let f = open_read(&path)?;
+  let size = regular_size(&f)?;
+  if size > max_artifact_bytes() {
+    let _ = f.close();
+    return Err(err_size());
+  }
+  let mut h = Sha256.new();
+  let mut buf = zero_buffer(chunk);
+  let mut off = 0;
+  while off < size {
+    let k = f.read_at(&mut buf, off).map_err(|e| err_read())?;
+    if k <= 0 {
+      let _ = f.close();
+      return Err(err_read());
+    }
+    let take = match off + k > size {
+      true => size - off,
+      false => k,
+    };
+    h.update(&buf.slice(0, take).unwrap_or(Bytes.new()));
+    off = off + take;
+  }
+  let _ = f.close();
+  let digest = h.finalize();
+  return Ok((hex_encode(&digest), size));
+}
+
+pub fn sha256_file(path: &String) -> Result<(String, Int), Int>
+  intent "成果物の SHA-256（64 KiB のチャンク）"
+  requires none
+  ensures none
+  effects fs
+{
+  return sha256_file_chunked(&path, chunk_bytes());
+}
+
+// 出力を排他的に作って書く（既存のファイル・symlink があれば失敗する）。
+pub fn write_new(path: &String, data: &Bytes) -> Result<Unit, Int>
+  intent "ファイルを排他的に作り、データを書く（既存・symlink は上書きしない）"
+  requires none
+  ensures none
+  effects fs
+{
+  let opts = fs.open_options();
+  let mut f = open_with(&path, &opts, true).map_err(|e| err_write())?;
+  let w = f.write_all(&data);
+  let _ = f.close();
+  return w.map_err(|e| err_write());
+}

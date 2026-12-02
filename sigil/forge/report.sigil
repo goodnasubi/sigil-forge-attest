@@ -1,0 +1,266 @@
+// 構造化レポート JSON（ADR 0076 決定 5 の「結果の受け渡し」2）。後続の CI ステップ・`sigil-orchestra`・Issue 起票スクリプトが消費する。
+// 入出力を持たない純粋な部品。キーは辞書順・空白なしの 1 行（末尾に改行 1 つ）。秘密・生のバイト列・鍵の中身は一切入れない。
+//
+//   {"action":"pass","artifact":{"name":"app","sha256":"…","size":123},"command":"verify","dependency_failures":[],
+//    "key_id":"…","policy_mode":"enforce","reason":0,"result":{"code":1,"name":"Verified"},"schema_version":"1",
+//    "verified_at":{"lower":"2026-01-01T00:00:00Z","upper":"2026-01-01T00:00:10Z"},"warn_expired":false}
+//
+// `artifact`・`verified_at` は、該当がなければ null。`key_id` は、証明を読めなかったときは空文字列。
+
+module forge.report
+  targets server
+  trust none
+
+use forge.codec.dec;
+use forge.codec.is_text;
+use forge.codec.json_string;
+use forge.codec.lit;
+
+pub fn schema_version() -> String
+  intent "レポートのスキーマ版"
+  requires none
+  ensures result == "1"
+  effects none
+{
+  return "1";
+}
+
+fn two(n: Int) -> String
+  intent "2 桁の 10 進（0 詰め）"
+  requires n >= 0 && n < 100
+  ensures none
+  effects none
+{
+  return match n < 10 {
+    true => concat_str("0", dec(n)),
+    false => dec(n),
+  };
+}
+
+fn concat_str(a: String, b: String) -> String
+  intent "文字列を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = a.as_bytes();
+  out.extend(&b.as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+// Unix 秒 → `YYYY-MM-DDTHH:MM:SSZ`（1970〜2099。範囲外は 1970-01-01T00:00:00Z）。
+pub fn format_rfc3339_utc(secs: Int) -> String
+  intent "Unix 秒を UTC の RFC 3339（YYYY-MM-DDTHH:MM:SSZ）にする"
+  requires none
+  ensures none
+  effects none
+{
+  if secs < 0 || secs >= 4102444800 {
+    return "1970-01-01T00:00:00Z";
+  }
+  let days = secs / 86400;
+  let rem = secs % 86400;
+  // 民間暦（Howard Hinnant の days_from_civil の逆）。
+  let z = days + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let y0 = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let m = match mp < 10 {
+    true => mp + 3,
+    false => mp - 9,
+  };
+  let y = match m <= 2 {
+    true => y0 + 1,
+    false => y0,
+  };
+  let head = concat_str(dec(y), concat_str("-", concat_str(two(m), concat_str("-", two(d)))));
+  let hh = rem / 3600;
+  let mm = rem % 3600 / 60;
+  let ss = rem % 60;
+  let tail = concat_str(two(hh), concat_str(":", concat_str(two(mm), concat_str(":", two(ss)))));
+  return concat_str(head, concat_str("T", concat_str(tail, "Z")));
+}
+
+pub struct ReportArtifact {
+  name: String,
+  sha256: String,
+  size: Int,
+}
+
+pub fn report_artifact(name: String, sha256: String, size: Int) -> ReportArtifact
+  intent "レポートに載せる成果物（名前・SHA-256・バイト数）"
+  requires none
+  ensures none
+  effects none
+{
+  return ReportArtifact { name: name, sha256: sha256, size: size };
+}
+
+pub struct ReportDependency {
+  name: String,
+  code: Int,
+}
+
+pub fn report_dependency(name: String, code: Int) -> ReportDependency
+  intent "失敗した依存（名前と、依存の失敗の番号 1〜7）"
+  requires none
+  ensures none
+  effects none
+{
+  return ReportDependency { name: name, code: code };
+}
+
+pub struct ReportInput {
+  command: String,
+  artifact: Option<ReportArtifact>,
+  failures: List<ReportDependency>,
+  key_id: String,
+  policy_mode: String,
+  reason: Int,
+  result_code: Int,
+  result_name: String,
+  action: String,
+  time: Option<(Int, Int)>,
+  warn_expired: Bool,
+}
+
+pub fn report_input(command: String, artifact: Option<ReportArtifact>, failures: List<ReportDependency>, key_id: String, policy_mode: String, reason: Int, result_code: Int, result_name: String, action: String, time: Option<(Int, Int)>, warn_expired: Bool) -> ReportInput
+  intent "レポートの入力をまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  return ReportInput { command: command, artifact: artifact, failures: failures, key_id: key_id, policy_mode: policy_mode, reason: reason, result_code: result_code, result_name: result_name, action: action, time: time, warn_expired: warn_expired };
+}
+
+// 名前に使えない文字（印字不能・非 ASCII）が入っていれば、決まった代わりの文字列にする（レポートが JSON として壊れない・内容を持ち込まない）。
+pub fn safe_name(s: &String) -> String
+  intent "レポートに載せる名前（ASCII の印字可能な文字で 256 バイト以下のものだけ。それ以外は \"(invalid)\"）"
+  requires none
+  ensures none
+  effects none
+{
+  return match is_text(&s, 256) {
+    true => s.clone(),
+    false => "(invalid)",
+  };
+}
+
+fn artifact_json(a: &Option<ReportArtifact>) -> Bytes
+  intent "artifact の JSON（なければ null）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  match a {
+    None => {
+      out.extend(&lit(&"null"));
+    }
+    Some(x) => {
+      out.extend(&lit(&"{\"name\":"));
+      out.extend(&json_string(&safe_name(&x.name)));
+      out.extend(&lit(&",\"sha256\":"));
+      out.extend(&json_string(&x.sha256));
+      out.extend(&lit(&",\"size\":"));
+      out.extend(&lit(&dec(x.size)));
+      out.push(125);
+    }
+  }
+  return out;
+}
+
+fn failures_json(items: &List<ReportDependency>) -> Bytes
+  intent "dependency_failures の JSON（配列。要素は {\"code\":…,\"name\":…}）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.push(91);
+  let mut i = 0;
+  while i < items.len() {
+    if i > 0 {
+      out.push(44);
+    }
+    match items.get(i) {
+      Some(f) => {
+        out.extend(&lit(&"{\"code\":"));
+        out.extend(&lit(&dec(f.code)));
+        out.extend(&lit(&",\"name\":"));
+        out.extend(&json_string(&safe_name(&f.name)));
+        out.push(125);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.push(93);
+  return out;
+}
+
+fn time_json(t: &Option<(Int, Int)>) -> Bytes
+  intent "verified_at の JSON（なければ null）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  match t {
+    None => {
+      out.extend(&lit(&"null"));
+    }
+    Some(p) => {
+      let (lo, hi) = p;
+      out.extend(&lit(&"{\"lower\":"));
+      out.extend(&json_string(&format_rfc3339_utc(lo)));
+      out.extend(&lit(&",\"upper\":"));
+      out.extend(&json_string(&format_rfc3339_utc(hi)));
+      out.push(125);
+    }
+  }
+  return out;
+}
+
+pub fn report_json(r: &ReportInput) -> Bytes
+  intent "構造化レポートの JSON（キーは辞書順・空白なし・末尾に改行 1 つ）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&lit(&"{\"action\":"));
+  out.extend(&json_string(&r.action));
+  out.extend(&lit(&",\"artifact\":"));
+  out.extend(&artifact_json(&r.artifact));
+  out.extend(&lit(&",\"command\":"));
+  out.extend(&json_string(&r.command));
+  out.extend(&lit(&",\"dependency_failures\":"));
+  out.extend(&failures_json(&r.failures));
+  out.extend(&lit(&",\"key_id\":"));
+  out.extend(&json_string(&r.key_id));
+  out.extend(&lit(&",\"policy_mode\":"));
+  out.extend(&json_string(&r.policy_mode));
+  out.extend(&lit(&",\"reason\":"));
+  out.extend(&lit(&dec(r.reason)));
+  out.extend(&lit(&",\"result\":{\"code\":"));
+  out.extend(&lit(&dec(r.result_code)));
+  out.extend(&lit(&",\"name\":"));
+  out.extend(&json_string(&r.result_name));
+  out.extend(&lit(&"},\"schema_version\":"));
+  out.extend(&json_string(&schema_version()));
+  out.extend(&lit(&",\"verified_at\":"));
+  out.extend(&time_json(&r.time));
+  out.extend(&lit(&",\"warn_expired\":"));
+  out.extend(&lit(&match r.warn_expired {
+    true => "true",
+    false => "false",
+  }));
+  out.push(125);
+  out.push(10);
+  return out;
+}

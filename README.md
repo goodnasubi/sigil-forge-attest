@@ -8,7 +8,7 @@
 
 ## 状態
 
-[ADR 0076](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0076-forge-attest.md) の決定 7 の段 1「純粋な核」を実装した。副作用（ファイル・鍵の読み込み・時計・ネットワーク）を持たない（`effects none`）検証の意味論だけで、Sigil で書いている。鍵保管・ファイル境界・CLI（段 2）、依存チェックと CI 連携（段 3）、観測・時刻・検証サービス（段 4）、公開前の検証（段 5）は含まない。
+[ADR 0076](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0076-forge-attest.md) の決定 7 の段 1「純粋な核」と段 2「鍵保管とローカル CLI」を実装した。段 1 は副作用を持たない（`effects none`）検証の意味論、段 2 はファイル境界（`store`）・レポート（`report`）・引数（`args`）・CLI（`cli`）で、Sigil で書いている。依存チェックと CI 連携（段 3）、観測・時刻・検証サービス（段 4）、公開前の検証（段 5）は含まない。
 
 ## 構成（`sigil/forge/`）
 
@@ -32,6 +32,21 @@
 - 失効鍵の判定は、信頼束にあるかどうかにかかわらず、署名の検証より先に行う（作成時刻にかかわらず全件拒否）。
 - ポリシーファイル（`policy.json`）の形は `forge/policy.sigil` の先頭に記す。
 
+## 段 2: 鍵保管とローカル CLI（`sigil/forge/store`・`report`・`args`・`cli`）
+
+```bash
+forge-attest sign   --key K --trust-bundle B --revocations R --artifact A --out OUT --kind K --version V --built-at T --source-repo O/R --source-commit SHA [--name N] [--dep name,source,pin,sha256]... (--time-lower S --time-upper S | --clock-error SEC)
+forge-attest verify --artifact A --trust-bundle B --revocations R --lock L --allowlist W [--attest F] [--policy P] [--measured name:sha256]... [--report FILE] (時刻の旗は sign と同じ)
+forge-attest check-deps --lock L --allowlist W (--attest F | --dep name,source,pin,sha256...) [--measured name:sha256]... [--report FILE]
+```
+
+- 終了コード: `0` = `Verified`、または `warn` で通した（`pass_warn`）／`1` = 検証の失敗（遮断）／`2` = 入力・鍵の権限・時刻・引数の誤りなど実行できない場合（標準エラーに `forge-attest: …`、標準出力は空）。
+- 標準出力は、構造化レポート JSON 1 行（キーは辞書順）。`--report FILE` にも同じ内容を排他的に作って書く（既存は上書きしない）。`check-deps` は、段 1 の許可表・ロック表・実測の照合をローカルで実行するだけで、署名は検証しない。
+- 鍵: `Dir` で親を開き `follow_symlinks(false)` で開く（symlink の鍵・途中の symlink は拒否）。権限は `File::mode` で見て、下位 6 ビット（`0o077`）が 1 つでも立っていれば拒否する。鍵は **32 バイトの生のスカラー**だけ（PEM は未対応）。読んだ直後に `Secret` に移し、エラーは番号だけで、鍵の中身はログ・標準出力・標準エラー・証明に出さない。
+- 成果物の SHA-256 は 64 KiB のチャンクで読みながら計算する（上限 4 GiB）。入力・出力ファイルも symlink を追わず、出力は排他的に作る。
+- `--clock-error` は壁時計 ± 秒の区間を使う（時刻源の同期・健全性の確認は段 4）。`verify_only` の鍵・失効した鍵・有効期間外の鍵では署名しない。
+- 実行試験（`tools/cli_e2e.py`）は、Python が独立に計算した期待値（hashlib・cryptography・os.chmod・os.symlink）で、鍵の権限（0o077）・symlink・不正な鍵・秘密の非漏洩・チャンクの SHA-256・sign と verify（改ざん検出を含む）・終了コードとレポート JSON・鍵のローテーション（重複期間・`verify_only`・失効・信頼束から外す）・時刻の旗・`check-deps`・引数の誤りを、評価器とネイティブ出力の両方で実行し、結果（終了コード・出力・作ったファイル）が一致することを確かめる。
+
 ## 検査
 
 ```bash
@@ -42,7 +57,7 @@ python3 -m pip install cryptography==50.0.2   # 固定ベクタの独立計算
 scripts/check.sh            # SIGIL_SRC=<sigil のチェックアウト> で場所を変えられる
 ```
 
-`scripts/check.sh` は、固定先の確認、整形・検査、固定ベクタの照合、試験（評価器とネイティブ）、変異試験を行う。CI（`.github/workflows/ci.yml`）も同じスクリプトを実行する。
+`scripts/check.sh` は、固定先の確認、整形・検査、固定ベクタの照合、試験（評価器とネイティブ）、段 2 の実行試験、変異試験を行う。CI（`.github/workflows/ci.yml`）も同じスクリプトを実行する。
 
 - **固定ベクタ**（`sigil/forgetest/vectors.sigil`）は、Sigil の実装とは独立に Python（`tools/gen_vectors.py`。hashlib と cryptography）が計算し、手で編集しない。正規化 JSON・署名の対象・署名（RFC 6979 の決定的な署名。Sigil の出力とバイト単位で一致する）・`key_id`・暦と、正常・改ざん・失効・期限・時刻・依存・ポリシーの各場面（99 件）を含む。`python3 tools/gen_vectors.py --check` で、コミットしたファイルが生成器の出力と一致することを確かめる。
 - **試験**（`sigil/forgetest/coretest.sigil`）は、固定ベクタに加えて、入力サイズ・件数の上限の境界（証明 256 KiB・依存 1,024 件・信頼束 512 KiB/256 鍵・失効一覧 1,024 件・表 512 KiB/1,024 件）、検証結果 7 分類と 3 つの動作の網羅、判定表（7 分類 × `warn`・`enforce`）、`warn` の 90 日と期限切れの自動 `enforce`、UTC 誤差区間の境界、取得元の接頭辞の境界を確かめる。落ちたときは「グループ × 10000 + 項目」を返す。
