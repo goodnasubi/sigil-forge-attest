@@ -282,7 +282,7 @@ def s_operational_formats(env):
         "--lock", "tpl/dep-lock.json",
         "--allowlist", "tpl/dep-allowlist.json",
         "--policy", "tpl/policy-enforce.json",
-        "--measured-file", "sigil-codec:tpl/empty.bin",
+        "--measured-file", "sigil-codec", "tpl/empty.bin",
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
         "--repo", REPO,
         "--report", "tpl/rep.json",
@@ -319,8 +319,8 @@ def s_operational_formats(env):
         "check-deps",
         "--lock", "op/dep-lock.json",
         "--allowlist", "op/dep-allowlist.json",
-        "--measured-file", "dep-a:deps/dep-a.tar",
-        "--measured-file", "dep-b:deps/dep-b.tar",
+        "--measured-file", "dep-a", "deps/dep-a.tar",
+        "--measured-file", "dep-b", "deps/dep-b.tar",
         "--repo", REPO,
         "--observe-log", "op/ok.ndjson",
         tag="op-ok",
@@ -351,8 +351,8 @@ def s_operational_formats(env):
         "check-deps",
         "--lock", "op/dep-lock.json",
         "--allowlist", "op/dep-allowlist.json",
-        "--measured-file", "dep-a:deps/dep-a-link.tar",
-        "--measured-file", "dep-b:deps/dep-b.tar",
+        "--measured-file", "dep-a", "deps/dep-a-link.tar",
+        "--measured-file", "dep-b", "deps/dep-b.tar",
         tag="op-symlink",
     )
     check(r.rc == 2 and "symlink" in r.err, "symlink の --measured-file が拒否されない: %d %r" % (r.rc, r.err))
@@ -367,8 +367,8 @@ def s_operational_formats(env):
         "check-deps",
         "--lock", "op/evil-lock.json",
         "--allowlist", "op/dep-allowlist.json",
-        "--measured-file", "dep-a:deps/dep-a.tar",
-        "--measured-file", "dep-b:deps/dep-b.tar",
+        "--measured-file", "dep-a", "deps/dep-a.tar",
+        "--measured-file", "dep-b", "deps/dep-b.tar",
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
         "--repo", REPO,
         "--observe-log", "op/evil.ndjson",
@@ -385,8 +385,8 @@ def s_operational_formats(env):
         "check-deps",
         "--lock", "op/dep-lock.json",
         "--allowlist", "op/dep-allowlist.json",
-        "--measured-file", "dep-a:deps/dep-a-tampered.tar",
-        "--measured-file", "dep-b:deps/dep-b.tar",
+        "--measured-file", "dep-a", "deps/dep-a-tampered.tar",
+        "--measured-file", "dep-b", "deps/dep-b.tar",
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
         "--repo", REPO,
         "--observe-log", "op/hash-mismatch.ndjson",
@@ -419,8 +419,8 @@ def s_operational_formats(env):
         "--trust-bundle", "op/trust-bundle.json",
         "--revocations", "op/revocations.json",
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
-        "--measured-file", "dep-a:deps/dep-a.tar",
-        "--measured-file", "dep-b:deps/dep-b.tar",
+        "--measured-file", "dep-a", "deps/dep-a.tar",
+        "--measured-file", "dep-b", "deps/dep-b.tar",
         tag="signed-allow-ok",
     )
     parse_report(r, 0, "check-deps", "Verified", "pass")
@@ -430,8 +430,8 @@ def s_operational_formats(env):
         "check-deps",
         "--lock", "op/dep-lock.json",
         "--allowlist", "op/allow-signed.json",
-        "--measured-file", "dep-a:deps/dep-a.tar",
-        "--measured-file", "dep-b:deps/dep-b.tar",
+        "--measured-file", "dep-a", "deps/dep-a.tar",
+        "--measured-file", "dep-b", "deps/dep-b.tar",
         tag="signed-allow-no-trust",
     )
     rep = parse_report(r, 1, "check-deps", "PolicyError", "block")
@@ -451,12 +451,111 @@ def s_operational_formats(env):
             "--trust-bundle", "op/trust-bundle.json",
             "--revocations", "op/revocations.json",
             "--time-lower", str(T0), "--time-upper", str(T0 + 5),
-            "--measured-file", "dep-a:deps/dep-a.tar",
-            "--measured-file", "dep-b:deps/dep-b.tar",
+            "--measured-file", "dep-a", "deps/dep-a.tar",
+            "--measured-file", "dep-b", "deps/dep-b.tar",
             tag="signed-allow-" + name,
         )
         rep = parse_report(r, 1, "check-deps", "PolicyError", "block")
         check(rep["reason"] == 15, "署名付き許可表否定 (%s) の reason 不正: %r" % (name, rep))
+
+    # コロンを含む依存名（pkg:core）とコロンを含むファイルパス（out/deps/pkg:core・deps/v1:2/pkg:core）を
+    # --measured-file <name> <path> の分離引数で曖昧さなく扱えること（check-deps と verify の両方）。
+    colon_dep = b"colon-dep-payload-v1" * 16
+    colon_tampered = b"colon-dep-payload-tampered" * 16
+    colon_app = b"colon-app-binary-v1" * 32
+    colon_name = "pkg:core"
+    colon_lock = op_lock_bytes([
+        {"name": colon_name, "source": "goodnasubi/sigil", "pin": "v1.0.0", "sha256": sha(colon_dep)},
+    ])
+    colon_allow = allow_bytes([
+        {"name": colon_name, "source_prefix": "goodnasubi/sigil", "pins": ["v1.0.0"]},
+    ])
+    env.write("colon/dep-lock.json", colon_lock)
+    env.write("colon/dep-allowlist.json", colon_allow)
+    env.write("colon/out/deps/pkg:core", colon_dep)
+    env.write("colon/out/deps/v1:2/pkg:core:tampered", colon_tampered)
+    env.write("colon/app.bin", colon_app)
+    env.write("colon/ci.key", ci_key.raw(), mode=0o600)
+
+    r = env.run(
+        "check-deps",
+        "--lock", "colon/dep-lock.json",
+        "--allowlist", "colon/dep-allowlist.json",
+        "--measured-file", colon_name, "colon/out/deps/pkg:core",
+        tag="colon-check-deps-ok",
+    )
+    parse_report(r, 0, "check-deps", "Verified", "pass")
+
+    r = env.run(
+        "check-deps",
+        "--lock", "colon/dep-lock.json",
+        "--allowlist", "colon/dep-allowlist.json",
+        "--measured-file", colon_name, "colon/out/deps/v1:2/pkg:core:tampered",
+        tag="colon-check-deps-tampered",
+    )
+    rep = parse_report(r, 1, "check-deps", "UnverifiedDependency", "block")
+    check(rep["dependency_failures"] == [{"code": 4, "name": colon_name}], "コロン付き依存の改ざん理由が不正: %r" % rep)
+
+    r = env.run(
+        "sign",
+        "--key", "colon/ci.key",
+        "--trust-bundle", "op/trust-bundle.json",
+        "--revocations", "op/revocations.json",
+        "--artifact", "colon/app.bin",
+        "--out", "colon/app.attest.json",
+        "--kind", "native-binary",
+        "--version", "1.0.0",
+        "--built-at", "2026-05-27T12:00:00Z",
+        "--source-repo", REPO,
+        "--source-commit", COMMIT,
+        "--dep", colon_name + ",goodnasubi/sigil,v1.0.0," + sha(colon_dep),
+        "--time-lower", str(T0), "--time-upper", str(T0 + 5),
+        tag="colon-sign",
+        check_files=("colon/app.attest.json",),
+    )
+    check(r.rc == 0, "コロン付き依存の sign 失敗: %d %r" % (r.rc, r.err))
+
+    r = env.run(
+        "verify",
+        "--artifact", "colon/app.bin",
+        "--attest", "colon/app.attest.json",
+        "--trust-bundle", "op/trust-bundle.json",
+        "--revocations", "op/revocations.json",
+        "--lock", "colon/dep-lock.json",
+        "--allowlist", "colon/dep-allowlist.json",
+        "--measured-file", colon_name, "colon/out/deps/pkg:core",
+        "--time-lower", str(T0), "--time-upper", str(T0 + 5),
+        tag="colon-verify-ok",
+    )
+    parse_report(r, 0, "verify", "Verified", "pass")
+
+    # --measured-file の引数不足（1 値のみ）や空文字の name / path は終了コード 2 で拒否される。
+    r = env.run(
+        "check-deps",
+        "--lock", "colon/dep-lock.json",
+        "--allowlist", "colon/dep-allowlist.json",
+        "--measured-file", colon_name,
+        tag="measured-file-missing-path",
+    )
+    check(r.rc == 2 and r.out == "", "--measured-file のパス欠落が終了コード 2 にならない: %d %r" % (r.rc, r.out))
+
+    r = env.run(
+        "check-deps",
+        "--lock", "colon/dep-lock.json",
+        "--allowlist", "colon/dep-allowlist.json",
+        "--measured-file", "", "colon/out/deps/pkg:core",
+        tag="measured-file-empty-name",
+    )
+    check(r.rc == 2 and r.out == "", "--measured-file の空名が終了コード 2 にならない: %d %r" % (r.rc, r.out))
+
+    r = env.run(
+        "check-deps",
+        "--lock", "colon/dep-lock.json",
+        "--allowlist", "colon/dep-allowlist.json",
+        "--measured-file", colon_name, "",
+        tag="measured-file-empty-path",
+    )
+    check(r.rc == 2 and r.out == "", "--measured-file の空パスが終了コード 2 にならない: %d %r" % (r.rc, r.out))
 
 
 # ---- 場面 2: 模擬 CI 3 段階・隔離構成・異常検出・観測出力 ----
@@ -482,7 +581,7 @@ def verify_workflow_template():
         check("release-signing" not in body, "非署名ジョブ %s に保護環境が含まれている" % non_sign)
         check("forge-attest sign" not in body, "非署名ジョブ %s が sign を呼んでいる" % non_sign)
     dep_body = "\n".join(jobs["dep-check"])
-    check("--measured-file" in dep_body and '"${MEASURED_ARGS[@]}"' in dep_body, "dep-check が --measured-file を渡していない")
+    check('--measured-file "${name}" "out/deps/${name}"' in dep_body and '"${MEASURED_ARGS[@]}"' in dep_body, "dep-check が --measured-file を分離引数で渡していない")
     check("name: fetched-deps" in dep_body, "dep-check が取得済み依存をアップロードしていない")
     build_body = "\n".join(jobs["build"])
     check("name: fetched-deps" in build_body, "build が取得済み依存を受け取っていない")
@@ -496,7 +595,7 @@ def verify_workflow_template():
     check("out/artifacts/build-deps.json" in sign_body and "--dep" in sign_body and '"${DEP_ARGS[@]}"' in sign_body, "sign-artifact がビルド依存メタデータを --dep で渡していない")
     verify_body = "\n".join(jobs["verify-gate"])
     check("name: fetched-deps" in verify_body, "verify-gate が取得済み依存を受け取っていない")
-    check("--measured-file" in verify_body and '"${MEASURED_ARGS[@]}"' in verify_body, "verify-gate が --measured-file を渡していない")
+    check('--measured-file "${name}" "out/deps/${name}"' in verify_body and '"${MEASURED_ARGS[@]}"' in verify_body, "verify-gate が --measured-file を分離引数で渡していない")
 
 
 def s_ci_three_stages_and_isolation(env):
@@ -530,7 +629,7 @@ def s_ci_three_stages_and_isolation(env):
         "--trust-bundle", "trust-bundle.json",
         "--revocations", "revocations.json",
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
-        "--measured-file", "dep-a:deps/dep-a.bin",
+        "--measured-file", "dep-a", "deps/dep-a.bin",
         "--repo", REPO,
         "--report", "dep-check.report.json",
         "--observe-log", "dep-check.ndjson",
@@ -588,7 +687,7 @@ def s_ci_three_stages_and_isolation(env):
         "--revocations", "revocations.json",
         "--lock", "dep-lock.json",
         "--allowlist", "dep-allowlist.json",
-        "--measured-file", "dep-a:deps/dep-a.bin",
+        "--measured-file", "dep-a", "deps/dep-a.bin",
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
         "--report", "verify.report.json",
         "--observe-log", "verify.ndjson",
@@ -654,7 +753,7 @@ def s_ci_three_stages_and_isolation(env):
         "--revocations", "revocations.json",
         "--lock", "dep-lock.json",
         "--allowlist", "dep-allowlist.json",
-        "--measured-file", "dep-a:deps/dep-a.bin",
+        "--measured-file", "dep-a", "deps/dep-a.bin",
         "--kind", "native-binary",
         "--repo", REPO,
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
@@ -683,7 +782,7 @@ def s_ci_three_stages_and_isolation(env):
         "--revocations", "revocations.json",
         "--lock", "dep-lock.json",
         "--allowlist", "dep-allowlist.json",
-        "--measured-file", "dep-a:deps/dep-a.bin",
+        "--measured-file", "dep-a", "deps/dep-a.bin",
         "--time-lower", str(T0), "--time-upper", str(T0 + 5),
         "--observe-log", "tampered.ndjson",
         cwd_sub="ci-main/stage3-verify",
@@ -745,7 +844,7 @@ def s_warn_to_enforce_migration(env):
     r = env.run(
         "verify", "--artifact", "app.bin", "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "dep-a:dep-a.bin", "--kind", "native-binary", "--repo", REPO,
+        "--measured-file", "dep-a", "dep-a.bin", "--kind", "native-binary", "--repo", REPO,
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         "--observe-log", "a-unsigned.ndjson",
         cwd_sub="mig", tag="stage-a-unsigned", check_files=("mig/a-unsigned.ndjson",),
@@ -757,7 +856,7 @@ def s_warn_to_enforce_migration(env):
     # A-2: 出所不明依存（check-deps）→ pass_warn (rc=0), WARN
     r = env.run(
         "check-deps", "--lock", "evil-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "evil-dep:dep-a.bin", "--repo", REPO,
+        "--measured-file", "evil-dep", "dep-a.bin", "--repo", REPO,
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         "--observe-log", "a-evildep.ndjson",
         cwd_sub="mig", tag="stage-a-evildep", check_files=("mig/a-evildep.ndjson",),
@@ -771,7 +870,7 @@ def s_warn_to_enforce_migration(env):
         "verify", "--artifact", "app.bin", "--attest", "expired.attest.json",
         "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "dep-a:dep-a.bin",
+        "--measured-file", "dep-a", "dep-a.bin",
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         cwd_sub="mig", tag="stage-a-expired-key",
     )
@@ -782,7 +881,7 @@ def s_warn_to_enforce_migration(env):
         "verify", "--artifact", "app-tampered.bin", "--attest", "ok.attest.json",
         "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "dep-a:dep-a.bin",
+        "--measured-file", "dep-a", "dep-a.bin",
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         "--observe-log", "a-tampered.ndjson",
         cwd_sub="mig", tag="stage-a-tampered-blocks", check_files=("mig/a-tampered.ndjson",),
@@ -795,7 +894,7 @@ def s_warn_to_enforce_migration(env):
         "verify", "--artifact", "app.bin", "--attest", "revoked.attest.json",
         "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "dep-a:dep-a.bin",
+        "--measured-file", "dep-a", "dep-a.bin",
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         "--observe-log", "a-revoked.ndjson",
         cwd_sub="mig", tag="stage-a-revoked-blocks", check_files=("mig/a-revoked.ndjson",),
@@ -808,7 +907,7 @@ def s_warn_to_enforce_migration(env):
     r = env.run(
         "verify", "--artifact", "app.bin", "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "dep-a:dep-a.bin", "--kind", "native-binary", "--repo", REPO,
+        "--measured-file", "dep-a", "dep-a.bin", "--kind", "native-binary", "--repo", REPO,
         "--time-lower", str(warn_exp), "--time-upper", str(warn_exp + 5),
         "--observe-log", "expired-warn-verify.ndjson",
         cwd_sub="mig", tag="warn-expired-verify", check_files=("mig/expired-warn-verify.ndjson",),
@@ -820,7 +919,7 @@ def s_warn_to_enforce_migration(env):
 
     r = env.run(
         "check-deps", "--lock", "evil-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "evil-dep:dep-a.bin", "--repo", REPO,
+        "--measured-file", "evil-dep", "dep-a.bin", "--repo", REPO,
         "--time-lower", str(warn_exp), "--time-upper", str(warn_exp + 5),
         "--observe-log", "expired-warn-deps.ndjson",
         cwd_sub="mig", tag="warn-expired-deps", check_files=("mig/expired-warn-deps.ndjson",),
@@ -833,7 +932,7 @@ def s_warn_to_enforce_migration(env):
     r_prot = env.run(
         "verify", "--artifact", "app.bin", "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-enforce.json",
-        "--measured-file", "dep-a:dep-a.bin",
+        "--measured-file", "dep-a", "dep-a.bin",
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         cwd_sub="mig", tag="stage-b-protected-enforce",
     )
@@ -841,7 +940,7 @@ def s_warn_to_enforce_migration(env):
     r_dev = env.run(
         "verify", "--artifact", "app.bin", "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json", "--policy", "policy-warn.json",
-        "--measured-file", "dep-a:dep-a.bin",
+        "--measured-file", "dep-a", "dep-a.bin",
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         cwd_sub="mig", tag="stage-b-dev-warn",
     )
@@ -852,7 +951,7 @@ def s_warn_to_enforce_migration(env):
         "verify", "--artifact", "app.bin", "--attest", "ok.attest.json",
         "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json",
-        "--measured-file", "dep-a:dep-a.bin",
+        "--measured-file", "dep-a", "dep-a.bin",
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         cwd_sub="mig", tag="stage-c-default-enforce-ok",
     )
@@ -861,7 +960,7 @@ def s_warn_to_enforce_migration(env):
         "verify", "--artifact", "app.bin",
         "--trust-bundle", "trust-bundle.json", "--revocations", "revocations.json",
         "--lock", "dep-lock.json", "--allowlist", "dep-allowlist.json",
-        "--measured-file", "dep-a:dep-a.bin",
+        "--measured-file", "dep-a", "dep-a.bin",
         "--time-lower", str(T0 + 10), "--time-upper", str(T0 + 20),
         cwd_sub="mig", tag="stage-c-default-enforce-block",
     )

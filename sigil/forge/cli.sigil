@@ -6,10 +6,10 @@
 //          [--observe-log NDJSON出力]
 //          （時刻: --time-lower 秒 --time-upper 秒、または --clock-error 秒。--clock-error は壁時計 ± 秒。時刻の同期の保証は段 4 の範囲）
 //   verify --artifact 成果物 --trust-bundle 信頼束 --revocations 失効一覧 --lock ロック表 --allowlist 許可表
-//          [--attest 証明（なければ Unsigned）] [--policy ポリシー] [--measured 名前:sha256]… [--measured-file 名前:パス]…
+//          [--attest 証明（なければ Unsigned）] [--policy ポリシー] [--measured 名前:sha256]… [--measured-file 名前 パス]…
 //          [--kind 種別] [--repo 元] [--report 出力] [--observe-log NDJSON出力] （時刻は sign と同じ）
 //   check-deps --lock ロック表 --allowlist 許可表 [--attest 証明 | --dep 名前,出所,pin,sha256 …]
-//          [--measured 名前:sha256]… [--measured-file 名前:パス]… [--policy ポリシー]
+//          [--measured 名前:sha256]… [--measured-file 名前 パス]… [--policy ポリシー]
 //          [--trust-bundle 信頼束 --revocations 失効一覧] [--repo 元] [--report 出力] [--observe-log NDJSON出力]
 //          （--attest も --dep も省略時は実運用ロック表の name/source/pin/sha256 から依存一覧を読む。時刻は --policy や署名付き許可表で使う）
 //
@@ -21,8 +21,10 @@ module forge.cli
   targets server
   trust none
 
+use forge.args.ArgPair;
 use forge.args.Args;
 use forge.args.all;
+use forge.args.all_pairs;
 use forge.args.opt;
 use forge.args.parse_args;
 use forge.args.parse_nat;
@@ -247,23 +249,24 @@ fn parse_measured(items: &List<String>) -> Result<List<MeasuredDep>, String>
   return Ok(out);
 }
 
-fn append_measured_files(items: &List<String>, out: &mut List<MeasuredDep>) -> Result<Unit, String>
-  intent "`--measured-file 名前:パス` の各ファイルの SHA-256 をチャンク計算して一覧へ足す"
+fn append_measured_files(items: &List<ArgPair>, out: &mut List<MeasuredDep>) -> Result<Unit, String>
+  intent "`--measured-file 名前 パス` の各ファイルの SHA-256 をチャンク計算して一覧へ足す"
   requires none
   ensures none
   effects fs
 {
   let mut i = 0;
   while i < items.len() {
-    let item = items.get(i).map(|v| v.clone()).unwrap_or("");
-    let parts = split_last_colon(&item);
-    let name = parts.get(0).map(|v| v.clone()).unwrap_or("");
-    let path = parts.get(1).map(|v| v.clone()).unwrap_or("");
-    if parts.len() != 2 || name.byte_len() == 0 || path.byte_len() == 0 {
-      return Err("--measured-file must be name:path");
+    match items.get(i) {
+      Some(item) => {
+        if item.first.byte_len() == 0 || item.second.byte_len() == 0 {
+          return Err("--measured-file requires non-empty name and path");
+        }
+        let (sha, size) = sha256_file(&item.second).map_err(|c| io_message(&"--measured-file", c))?;
+        out.push(measured_dep(item.first.clone(), sha));
+      }
+      None => {}
     }
-    let (sha, size) = sha256_file(&path).map_err(|c| io_message(&"--measured-file", c))?;
-    out.push(measured_dep(name, sha));
     i = i + 1;
   }
   return Ok(unit_value());
@@ -462,7 +465,7 @@ fn verify_inner(a: &Args) -> Result<Int, String>
   let attest = read_optional(&a, &"attest", max_envelope_bytes())?;
   let policy = read_optional(&a, &"policy", max_policy_bytes())?;
   let mut measured = parse_measured(&all(&a, &"measured"))?;
-  append_measured_files(&all(&a, &"measured-file"), &mut measured)?;
+  append_measured_files(&all_pairs(&a, &"measured-file"), &mut measured)?;
   let report_path = opt(&a, &"report");
   let obs_path = opt(&a, &"observe-log");
   let o = verify(&attest, &sha, &bundle, &revs, &Some(iv.clone()), &lock, &allow, &measured, &policy);
@@ -559,7 +562,7 @@ fn check_deps_inner(a: &Args) -> Result<Int, String>
   let revs_bytes = read_optional(&a, &"revocations", max_bundle_bytes())?;
   let opt_iv = time_of_args_optional(&a)?;
   let mut measured = parse_measured(&all(&a, &"measured"))?;
-  append_measured_files(&all(&a, &"measured-file"), &mut measured)?;
+  append_measured_files(&all_pairs(&a, &"measured-file"), &mut measured)?;
   let report_path = opt(&a, &"report");
   let obs_path = opt(&a, &"observe-log");
   let repo = opt(&a, &"repo").unwrap_or("");
@@ -767,9 +770,9 @@ pub fn run(argv: &List<String>) -> Int
 {
   let time = "time-lower,time-upper,clock-error";
   let parsed = match argv.get(0).map(|v| v.clone()).unwrap_or("") {
-    "sign" => parse_args(&argv, &join3(&"key,trust-bundle,revocations,artifact,out,kind,version,built-at,source-repo,source-commit,name,observe-log,", &time, &""), &"dep"),
-    "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,kind,repo,report,observe-log,", &time, &""), &"measured,measured-file"),
-    "check-deps" => parse_args(&argv, &join3(&"lock,allowlist,attest,policy,trust-bundle,revocations,repo,report,observe-log,", &time, &""), &"dep,measured,measured-file"),
+    "sign" => parse_args(&argv, &join3(&"key,trust-bundle,revocations,artifact,out,kind,version,built-at,source-repo,source-commit,name,observe-log,", &time, &""), &"dep", &""),
+    "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,kind,repo,report,observe-log,", &time, &""), &"measured", &"measured-file"),
+    "check-deps" => parse_args(&argv, &join3(&"lock,allowlist,attest,policy,trust-bundle,revocations,repo,report,observe-log,", &time, &""), &"dep,measured", &"measured-file"),
     _ => Err(1),
   };
   match parsed {

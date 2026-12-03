@@ -51,7 +51,7 @@ forge-attest check-deps --lock L --allowlist W (--attest F | --dep name,source,p
 
 ## 段 3: 依存チェックと CI 連携（`docs/ci-integration.md`・`templates/`・`sigil/forge/observe`）
 
-- 依存ロック表の実運用形式（`name`/`source`/`pin`/`sha256`）により、`check-deps` は `--dep` や `--attest` なしでビルド前依存チェックを実行でき、`--measured-file name:path` で依存ファイルの実測 SHA-256 をチャンク計算できる。
+- 依存ロック表の実運用形式（`name`/`source`/`pin`/`sha256`）により、`check-deps` は `--dep` や `--attest` なしでビルド前依存チェックを実行でき、`--measured-file name path` で依存ファイルの実測 SHA-256 をチャンク計算できる。
 - 許可表は平文管理形式と `policy-sign` 鍵による署名付き形式の両方を検証する（信頼束なしで署名付き許可表が渡された場合や署名不正・失効鍵・期限切れ鍵は fail-closed）。
 - CI 3 段階（依存チェック → ビルド → 隔離署名 → 検証ゲート）のワークフロー雛形を `templates/ci/forge-attest-pipeline.yml` に、設定テンプレートを `templates/config/` に置く。PR ジョブへ署名鍵を渡さない隔離構成とする。
 - `--observe-log FILE` により、`sigil-argus-observe` 契約（ADR 0076 決定 4.2・ADR 0067 決定 2）に沿った NDJSON 観測ログを出力する。

@@ -1,16 +1,24 @@
-// コマンドラインの引数の読み取り（段 2 の CLI）。入出力を持たない純粋な部品。
+// コマンドラインの引数の読み取り（段 2・段 3 の CLI）。入出力を持たない純粋な部品。
 //
-// 形: `<コマンド> --名前 値 --名前 値 …`。どの旗も値を 1 つ取る。許される旗は、コマンドごとに呼び出し側が渡す。
-// 同じ旗の繰り返しは、`multi` に挙げたもの（`dep`・`measured`）だけ許す。未知の旗・値の欠落・`--` で始まらない位置引数は拒否する。
+// 形: `<コマンド> --名前 値 …` および 2 値を取る旗 `--名前 値1 値2 …`。許される旗は、コマンドごとに呼び出し側が渡す。
+// 同じ旗の繰り返しは、`multi`（1 値）と `pairs`（2 値）に挙げたものだけ許す。未知の旗・値の欠落・`--` で始まらない位置引数は拒否する。
 
 module forge.args
   targets server
   trust none
 
+pub struct ArgPair {
+  first: String,
+  second: String,
+}
+
 pub struct Args {
   command: String,
   names: List<String>,
   values: List<String>,
+  pair_names: List<String>,
+  pair_firsts: List<String>,
+  pair_seconds: List<String>,
 }
 
 // エラーの番号: 1 コマンドがない 2 旗でない引数 3 未知の旗 4 値がない 5 旗の重複。
@@ -72,9 +80,9 @@ fn flag_name(arg: &String) -> Option<String>
   return b.slice(2, b.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().ok();
 }
 
-// `single` は 1 回だけ、`multi` は繰り返せる旗の名前（コンマ区切り）。
-pub fn parse_args(argv: &List<String>, single: &String, multi: &String) -> Result<Args, Int>
-  intent "コマンドと `--名前 値` の組を読む（未知の旗・値の欠落・旗の重複は拒否）"
+// `single` は 1 回だけ（1 値）、`multi` は繰り返せる旗（1 値）、`pairs` は繰り返せる旗（2 値）。いずれもコンマ区切り。
+pub fn parse_args(argv: &List<String>, single: &String, multi: &String, pairs: &String) -> Result<Args, Int>
+  intent "コマンドと `--名前 値` / `--名前 値1 値2` の組を読む（未知の旗・値の欠落・旗の重複は拒否）"
   requires none
   ensures none
   effects none
@@ -82,27 +90,42 @@ pub fn parse_args(argv: &List<String>, single: &String, multi: &String) -> Resul
   let command = argv.get(0).map(|v| v.clone()).ok_or(1)?;
   let singles = split_on(&single, 44);
   let multis = split_on(&multi, 44);
+  let pair_flags = split_on(&pairs, 44);
   let mut names = List.new();
   let mut values = List.new();
+  let mut pair_names = List.new();
+  let mut pair_firsts = List.new();
+  let mut pair_seconds = List.new();
   let mut i = 1;
   while i < argv.len() {
     let arg = argv.get(i).map(|v| v.clone()).unwrap_or("");
     let name = flag_name(&arg).ok_or(2)?;
+    let is_pair = has_name(&pair_flags, &name);
     let is_multi = has_name(&multis, &name);
-    if !is_multi && !has_name(&singles, &name) {
+    if !is_pair && !is_multi && !has_name(&singles, &name) {
       return Err(3);
     }
-    if i + 1 >= argv.len() {
-      return Err(4);
+    if is_pair {
+      if i + 2 >= argv.len() {
+        return Err(4);
+      }
+      pair_names.push(name);
+      pair_firsts.push(argv.get(i + 1).map(|v| v.clone()).unwrap_or(""));
+      pair_seconds.push(argv.get(i + 2).map(|v| v.clone()).unwrap_or(""));
+      i = i + 3;
+    } else {
+      if i + 1 >= argv.len() {
+        return Err(4);
+      }
+      if !is_multi && has_name(&names, &name) {
+        return Err(5);
+      }
+      names.push(name);
+      values.push(argv.get(i + 1).map(|v| v.clone()).unwrap_or(""));
+      i = i + 2;
     }
-    if !is_multi && has_name(&names, &name) {
-      return Err(5);
-    }
-    names.push(name);
-    values.push(argv.get(i + 1).map(|v| v.clone()).unwrap_or(""));
-    i = i + 2;
   }
-  return Ok(Args { command: command, names: names, values: values });
+  return Ok(Args { command: command, names: names, values: values, pair_names: pair_names, pair_firsts: pair_firsts, pair_seconds: pair_seconds });
 }
 
 pub fn opt(a: &Args, name: &String) -> Option<String>
@@ -139,6 +162,30 @@ pub fn all(a: &Args, name: &String) -> List<String>
       Some(n) => {
         if n == name {
           out.push(a.values.get(i).map(|v| v.clone()).unwrap_or(""));
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn all_pairs(a: &Args, name: &String) -> List<ArgPair>
+  intent "繰り返せる 2 値の旗の組（出てきた順）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < a.pair_names.len() {
+    match a.pair_names.get(i) {
+      Some(n) => {
+        if n == name {
+          let first = a.pair_firsts.get(i).map(|v| v.clone()).unwrap_or("");
+          let second = a.pair_seconds.get(i).map(|v| v.clone()).unwrap_or("");
+          out.push(ArgPair { first: first, second: second });
         }
       }
       None => {}

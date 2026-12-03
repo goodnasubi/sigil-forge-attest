@@ -45,12 +45,12 @@ jobs:
           set -euo pipefail
           mkdir -p out/reports out/observe
           # 実運用形式の dep-lock.json（name/source/pin/sha256）と dep-allowlist.json をビルド前に照合する。
-          # 依存ファイルの実測は --measured-file name:path でチャンク SHA-256 を計算する。
+          # 依存ファイルの実測は --measured-file <name> <path> でチャンク SHA-256 を計算する。
           # 移行期は --policy policy.json と --clock-error 5 を併用する（省略時は既定 enforce）。
           MEASURED_ARGS=()
           while IFS= read -r name; do
             [ -n "$name" ] || continue
-            MEASURED_ARGS+=(--measured-file "${name}:out/deps/${name}")
+            MEASURED_ARGS+=(--measured-file "${name}" "out/deps/${name}")
           done < <(jq -r '.entries[].name' dep-lock.json)
           forge-attest check-deps \
             --lock dep-lock.json \
@@ -219,7 +219,7 @@ jobs:
           MEASURED_ARGS=()
           while IFS= read -r name; do
             [ -n "$name" ] || continue
-            MEASURED_ARGS+=(--measured-file "${name}:out/deps/${name}")
+            MEASURED_ARGS+=(--measured-file "${name}" "out/deps/${name}")
           done < <(jq -r '.entries[].name' dep-lock.json)
           # 保護ブランチ／タグは policy-enforce.json（または省略の既定 enforce）、
           # 移行期の開発 PR は期限付き policy-warn.json を使う（段階 B）。
