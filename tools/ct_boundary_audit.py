@@ -39,12 +39,31 @@ COMPARE = re.compile(r"(==|!=|<=|>=|(?<![-=])<(?![-=])|(?<![-=])>(?![-=]))")
 
 
 def strip(src):
-    """行コメントと文字列リテラルの中身を落とす。"""
+    """行コメントと文字列リテラルの中身を落とす。文字列とコメントは 1 回の走査で扱う（文字列の中の `//` はコメントではない）。"""
     out = []
     for line in src.splitlines():
-        line = re.sub(r"//.*$", "", line) if '"' not in line.split("//")[0] or line.count('"') % 2 == 0 else line
-        line = re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)
-        out.append(line)
+        res = []
+        i = 0
+        in_str = False
+        while i < len(line):
+            c = line[i]
+            if in_str:
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == '"':
+                    in_str = False
+                    res.append('"')
+            else:
+                if c == '"':
+                    in_str = True
+                    res.append('"')
+                elif c == "/" and line[i + 1:i + 2] == "/":
+                    break
+                else:
+                    res.append(c)
+            i += 1
+        out.append("".join(res))
     return "\n".join(out)
 
 
@@ -124,6 +143,7 @@ def selftest(sources):
     fails("新しい HMAC の使用", ("verify.sigil", "pub fn verify(", "pub fn zz(k: &Secret) -> Int\n{\n  let h = hmac_sha256(&k, &Bytes.new());\n  return 0;\n}\n\npub fn verify("))
     fails("公開鍵の照合を == にする", ("cli.sigil", "ct_eq(&entry.public_key, &public_key)", "entry.public_key == public_key"))
     fails("秘密を持つ関数を足す", ("sign.sigil", "pub fn key_id_of(", "pub fn leak(private_key: &EcdsaP256PrivateKey) -> Int\n{\n  return 0;\n}\n\npub fn key_id_of("))
+    fails("文字列の中の // の後ろに秘密依存の分岐を隠す", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "let url = \"https://example.com\"; if scalar.get(0).unwrap_or(0) == 0 { return Err(1); }\n  let secret = Secret.from_bytes(scalar);"))
     fails("秘密の比較を足す", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "let secret = Secret.from_bytes(scalar);\n  if scalar == secret { return Err(1); }"))
 
 
@@ -139,7 +159,7 @@ def main():
         sys.exit(1)
     selftest(sources)
     print("定数時間境界の確認: 暗号部品の使用箇所 %d ファイル・秘密を持つ型を扱う関数 %d 件が期待表と一致し、秘密の比較・出力・expose がない"
-          % (len(seen_uses), len(secret_funcs)) + "（検査自体も、壊した複製 6 通りを検出する）")
+          % (len(seen_uses), len(secret_funcs)) + "（検査自体も、壊した複製 7 通りを検出する）")
 
 
 if __name__ == "__main__":
