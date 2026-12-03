@@ -45,6 +45,7 @@ jobs:
           set -euo pipefail
           mkdir -p out/reports out/observe
           # 実運用形式の dep-lock.json（name/source/pin/sha256）と dep-allowlist.json をビルド前に照合する。
+          # 署名付き許可表にも対応するため、公開の信頼束と失効一覧を --clock-error と併せて渡す（署名鍵は渡さない）。
           # 依存ファイルの実測は --measured-file <name> <path> でチャンク SHA-256 を計算する。
           # 移行期は --policy policy.json と --clock-error 5 を併用する（省略時は既定 enforce）。
           MEASURED_ARGS=()
@@ -53,6 +54,8 @@ jobs:
             MEASURED_ARGS+=(--measured-file "${name}" "out/deps/${name}")
           done < <(jq -r '.entries[].name' dep-lock.json)
           forge-attest check-deps \
+            --trust-bundle trust-bundle.json \
+            --revocations revocations.json \
             --lock dep-lock.json \
             --allowlist dep-allowlist.json \
             --policy policy.json \

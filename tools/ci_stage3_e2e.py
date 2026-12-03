@@ -581,6 +581,8 @@ def verify_workflow_template():
         check("release-signing" not in body, "非署名ジョブ %s に保護環境が含まれている" % non_sign)
         check("forge-attest sign" not in body, "非署名ジョブ %s が sign を呼んでいる" % non_sign)
     dep_body = "\n".join(jobs["dep-check"])
+    check("--trust-bundle trust-bundle.json" in dep_body and "--revocations revocations.json" in dep_body, "dep-check が公開の信頼束と失効一覧を渡していない")
+    check("--clock-error" in dep_body, "dep-check が時刻誤差フラグを渡していない")
     check('--measured-file "${name}" "out/deps/${name}"' in dep_body and '"${MEASURED_ARGS[@]}"' in dep_body, "dep-check が --measured-file を分離引数で渡していない")
     check("name: fetched-deps" in dep_body, "dep-check が取得済み依存をアップロードしていない")
     build_body = "\n".join(jobs["build"])
