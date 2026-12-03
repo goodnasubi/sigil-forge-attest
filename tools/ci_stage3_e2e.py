@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SIG_ROOT = os.path.join(ROOT, "sigil")
+SIG_ROOT = os.environ.get("FORGE_SIG_ROOT") or os.path.join(ROOT, "sigil")  # 変異試験は壊した複製を指す
 CLI_FILE = os.path.join(SIG_ROOT, "forge", "cli.sigil")
 PIPELINE_TEMPLATE = os.path.join(ROOT, "templates", "ci", "forge-attest-pipeline.yml")
 CONFIG_TEMPLATE_DIR = os.path.join(ROOT, "templates", "config")

@@ -1,0 +1,149 @@
+// 時刻の供給の消費側（ADR 0076 決定 2.3・6.2、ADR 0074 決定 5、段 4）。入出力を持たない純粋な部品。
+//
+// `sigil-hourglass-time` は、利用ホストごとに推定 UTC と非負の誤差上限の一組を保持し、同期中または有効なホールドオーバーで誤差上限が 500 ms 以下のときだけ
+// 供給する。供給できないとき（未同期・誤差上限の超過・品質が不明・範囲外）は時刻を作らない。forge-attest は、その供給の記録（`time-supply.json`）を
+// 厳格に読み、検証用の UTC 誤差区間（Unix 秒、下端は切り下げ・上端は切り上げ）へ換算する。読めない・供給できない・矛盾する記録は、すべて「時刻を使えない」で、
+// 検証を成功させない（fail-closed）。
+//
+// 供給の記録（`time-supply.json`）の形（細則。ADR に文面のない、段 4 で決めた点）:
+//   供給できる: {"version":"v1","status":"available","lower_ns":<UTC ナノ秒>,"upper_ns":<UTC ナノ秒>,"bound_ns":<誤差上限ナノ秒>}
+//   供給できない: {"version":"v1","status":"unavailable","reason":<1 未同期・2 誤差上限の超過・3 品質が不明・4 範囲外>}
+//   `lower_ns <= upper_ns`。`bound_ns` は区間の幅の半分（`(upper_ns - lower_ns + 1) / 2`）と一致しなければならない（誤差上限を偽って小さく書けない）。
+//   区間は 1970-01-01 以上 2100-01-01 以下。誤差上限は 500 ms 以下。500 ms は供給側の UTC 誤差予算で、有効期間に足す猶予ではない。
+
+module forge.timesrc
+  targets server
+  trust none
+
+use forge.envelope.child;
+use forge.envelope.int_at;
+use forge.envelope.keys_exactly;
+use forge.envelope.object_fields;
+use forge.envelope.parse_json;
+use forge.envelope.str_field;
+use forge.keys.TimeInterval;
+use forge.keys.time_interval;
+
+pub fn max_supply_bytes() -> Int
+  intent "時刻の供給の記録の入力サイズの上限（4 KiB）"
+  requires none
+  ensures result == 4096
+  effects none
+{
+  return 4096;
+}
+
+pub fn max_bound_ns() -> Int
+  intent "供給できる誤差上限（500 ms。ADR 0074 決定 5）"
+  requires none
+  ensures result == 500000000
+  effects none
+{
+  return 500000000;
+}
+
+pub fn max_utc_ns() -> Int
+  intent "供給の区間の上限（2100-01-01T00:00:00Z のナノ秒）"
+  requires none
+  ensures result == 4102444800000000000
+  effects none
+{
+  return 4102444800000000000;
+}
+
+pub fn max_skew_secs() -> Int
+  intent "供給の記録が古いまたはホストの壁時計と大きく食い違うと判定する幅（300 秒。記録の鮮度の粗い確認）"
+  requires none
+  ensures result == 300
+  effects none
+{
+  return 300;
+}
+
+// 失敗の番号: 1 未同期 2 誤差上限の超過 3 品質が不明 4 範囲外 5 記録が不正（形・矛盾）。
+pub fn parse_supply(data: &Bytes) -> Result<TimeInterval, Int>
+  intent "時刻の供給の記録を厳格に読み、UTC 誤差区間（秒。下端は切り下げ・上端は切り上げ）にする（供給できない・不正は失敗の番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_supply_bytes()).map_err(|e| 5)?;
+  let f = object_fields(&v, v.root()).ok_or(5)?;
+  let version = str_field(&v, &f, &"version").ok_or(5)?;
+  let status = str_field(&v, &f, &"status").ok_or(5)?;
+  if version != "v1" {
+    return Err(5);
+  }
+  if status == "unavailable" {
+    if !keys_exactly(&f, &"version,status,reason") {
+      return Err(5);
+    }
+    let r_idx = child(&f, &"reason").ok_or(5)?;
+    let reason = int_at(&v, r_idx).ok_or(5)?;
+    if reason < 1 || reason > 4 {
+      return Err(5);
+    }
+    return Err(reason);
+  }
+  if status != "available" || !keys_exactly(&f, &"version,status,lower_ns,upper_ns,bound_ns") {
+    return Err(5);
+  }
+  let lo = int_at(&v, child(&f, &"lower_ns").ok_or(5)?).ok_or(5)?;
+  let hi = int_at(&v, child(&f, &"upper_ns").ok_or(5)?).ok_or(5)?;
+  let bound = int_at(&v, child(&f, &"bound_ns").ok_or(5)?).ok_or(5)?;
+  if lo < 0 || lo > hi || bound < 0 {
+    return Err(5);
+  }
+  if hi > max_utc_ns() {
+    return Err(4);
+  }
+  if bound != (hi - lo + 1) / 2 {
+    return Err(5);
+  }
+  if bound > max_bound_ns() {
+    return Err(2);
+  }
+  let lower = lo / 1000000000;
+  let upper = (hi + 999999999) / 1000000000;
+  return time_interval(lower, upper).ok_or(5);
+}
+
+// 記録の鮮度の粗い確認。ホストの壁時計が、区間から max_skew_secs 秒より離れているときは、古い記録または壊れた時計とみなして使わない。
+pub fn fresh(iv: &TimeInterval, wall_now: Int) -> Bool
+  intent "供給の区間が壁時計から max_skew_secs 秒以内か（古い記録の再利用を防ぐ）"
+  requires none
+  ensures none
+  effects none
+{
+  return iv.lower_secs - max_skew_secs() <= wall_now && wall_now <= iv.upper_secs + max_skew_secs();
+}
+
+pub fn supply_error_text(code: Int) -> String
+  intent "時刻を使えない理由の固定の文言（番号は parse_supply の失敗）"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    1 => "time is unavailable: the time source is not synchronized",
+    2 => "time is unavailable: the error bound exceeds 500 ms",
+    3 => "time is unavailable: the time quality is unknown",
+    4 => "time is unavailable: the interval is out of range",
+    _ => "time supply record is invalid",
+  };
+}
+
+pub fn supply_error_token(code: Int) -> String
+  intent "時刻を使えない理由の短い語（準備の状態に載せる。番号は parse_supply の失敗）"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    1 => "unsynchronized",
+    2 => "error_too_large",
+    3 => "quality_unknown",
+    4 => "out_of_range",
+    _ => "invalid_record",
+  };
+}

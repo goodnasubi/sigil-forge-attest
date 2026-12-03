@@ -1,0 +1,470 @@
+// ローカル検証照会サービス（ADR 0076 決定 1・6.2、段 4）。`sigil-orchestra` が起動・停止・再起動を指揮し、一族の部品や利用者が
+// 検証結果や信頼束の状態を引ける窓口。初版はループバック限定。
+//
+//   - 待ち受けは 127.0.0.1 だけ（アドレスを指定する旗がない）。接続元もループバックでなければ、読まずに閉じる。`Host` もループバックの名前とポートだけを受ける。
+//   - 1 接続 1 要求（Connection: close）。要求の見出し 8 KiB・本文 4 KiB・読み書きの時間 5 秒の上限。同時処理は 1 件（受け付けは直列。待ち行列は 16）。
+//   - 起動と準備完了の分離: 待ち受けを始めた時点で「起動」（GET /livez が 200）。信頼束・失効一覧・時刻がそろうまで「準備未完了」
+//     （GET /readyz が 503）で、そのあいだ検証の要求は 503 で断る（fail-closed）。時刻は要求のたびに sigil-hourglass-time の供給の記録から読み直し、
+//     供給できなくなれば準備未完了へ戻る。信頼束・失効一覧・表・ポリシーは、起動時と POST /v1/reload のときに読み直す（key_reload）。
+//   - 検証の要求は、`--artifact-root` からの相対パスだけ（絶対パス・`..`・symlink を拒否）。任意のファイルを読ませない。
+//
+// 経路（応答はすべて JSON。メトリクスだけ NDJSON）:
+//   GET  /livez       → 200 {"schema_version":"1","state":"started"}
+//   GET  /readyz      → 準備完了 200／準備未完了 503（本文は準備の状態の JSON。ready.sigil）
+//   GET  /v1/status   → 200 準備の状態の JSON（準備未完了でも 200）
+//   POST /v1/reload   → 信頼束などを読み直す。準備の状態の JSON（準備完了 200／未完了 503）。観測ログに key_reload を出す
+//   POST /v1/verify   → 本文 {"name":…,"artifact":相対パス,"attest":相対パス[,"kind":…][,"measured":[…]]}。準備完了のときだけ検証し、検証のレポート JSON を 200 で返す（動作は action）
+//   GET  /v1/metrics  → 200 NDJSON（累積の Counter と、有効な鍵の Gauge）
+// 観測ログ（NDJSON）は標準出力へ 1 行ずつ。待ち受けのポートは `--port-file` に書く（標準出力の形式を壊さない）。
+
+module forge.service
+  targets server
+  trust none
+
+use forge.codec.dec;
+use forge.codec.json_string;
+use forge.codec.lit;
+use forge.deps.max_table_bytes;
+use forge.engine.inputs_new;
+use forge.engine.supply_status;
+use forge.engine.verify_component;
+use forge.gate.Component;
+use forge.gate.parse_request;
+use forge.httpmini.Head;
+use forge.httpmini.head_end;
+use forge.httpmini.host_ok;
+use forge.httpmini.max_body_bytes;
+use forge.httpmini.max_head_bytes;
+use forge.httpmini.parse_head;
+use forge.httpmini.response;
+use forge.keys.TimeInterval;
+use forge.keys.active_keys;
+use forge.keys.max_bundle_bytes;
+use forge.keys.parse_trust_bundle;
+use forge.metrics.Counts;
+use forge.metrics.counts_new;
+use forge.metrics.counts_render;
+use forge.metrics.keys_gauges;
+use forge.metrics.record_verify;
+use forge.observe.observe_input;
+use forge.observe.observe_ndjson;
+use forge.policy.max_policy_bytes;
+use forge.ready.ReadyState;
+use forge.ready.evaluate;
+use forge.ready.state_json;
+use forge.ready.with_tables;
+use forge.store.read_limited;
+use forge.store.write_new;
+
+pub struct Config {
+  root: String,
+  bundle: String,
+  revs: String,
+  lock: String,
+  allow: String,
+  policy: Option<String>,
+  supply: String,
+  repo: String,
+  port: Int,
+  port_file: Option<String>,
+  max_requests: Int,
+}
+
+pub fn config_new(root: String, bundle: String, revs: String, lock: String, allow: String, policy: Option<String>, supply: String, repo: String, port: Int, port_file: Option<String>, max_requests: Int) -> Config
+  intent "サービスの設定をまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  return Config { root: root, bundle: bundle, revs: revs, lock: lock, allow: allow, policy: policy, supply: supply, repo: repo, port: port, port_file: port_file, max_requests: max_requests };
+}
+
+struct Loaded {
+  bundle: Option<Bytes>,
+  revs: Option<Bytes>,
+  lock: Option<Bytes>,
+  allow: Option<Bytes>,
+  policy: Option<Bytes>,
+  policy_given: Bool,
+}
+
+fn load(cfg: &Config) -> Loaded
+  intent "信頼束・失効一覧・表・ポリシーを読み直す（読めないものは None。ポリシーを指定して読めなければ準備未完了）"
+  requires none
+  ensures none
+  effects fs
+{
+  let policy = match cfg.policy {
+    Some(p) => read_limited(&p, max_policy_bytes()).ok(),
+    None => None,
+  };
+  return Loaded { bundle: read_limited(&cfg.bundle, max_bundle_bytes()).ok(), revs: read_limited(&cfg.revs, max_bundle_bytes()).ok(), lock: read_limited(&cfg.lock, max_table_bytes()).ok(), allow: read_limited(&cfg.allow, max_table_bytes()).ok(), policy: policy, policy_given: cfg.policy.is_some() };
+}
+
+fn tables_ok(ld: &Loaded) -> Bool
+  intent "ロック表・許可表（と指定したポリシー）が読めているか"
+  requires none
+  ensures none
+  effects none
+{
+  return ld.lock.is_some() && ld.allow.is_some() && (!ld.policy_given || ld.policy.is_some());
+}
+
+struct Resp {
+  status: Int,
+  ctype: String,
+  body: Bytes,
+}
+
+fn json_resp(status: Int, body: Bytes) -> Resp
+  intent "JSON の応答"
+  requires none
+  ensures none
+  effects none
+{
+  return Resp { status: status, ctype: "application/json", body: body };
+}
+
+fn error_resp(status: Int, token: &String) -> Resp
+  intent "固定の語のエラー応答 {\"error\":…}"
+  requires none
+  ensures none
+  effects none
+{
+  let mut b = lit(&"{\"error\":");
+  b.extend(&json_string(&token));
+  b.extend(&lit(&"}\n"));
+  return json_resp(status, b);
+}
+
+fn current_state(cfg: &Config, ld: &Loaded) -> (ReadyState, Option<TimeInterval>)
+  intent "いまの準備の状態（時刻は毎回、供給の記録から読み直す。ロック表などが読めなければ準備未完了）"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let (iv, why) = supply_status(&cfg.supply);
+  let st = with_tables(&evaluate(&ld.bundle, &ld.revs, &iv, &why), tables_ok(&ld));
+  return (st, iv);
+}
+
+fn is_ready(st: &ReadyState, ld: &Loaded) -> Bool
+  intent "検証を受け付けてよいか（準備完了かつ表が読めている）"
+  requires none
+  ensures none
+  effects none
+{
+  return st.ready;
+}
+
+fn status_resp(st: &ReadyState, ld: &Loaded) -> Resp
+  intent "準備の状態の応答（準備完了なら 200、未完了なら 503）"
+  requires none
+  ensures none
+  effects none
+{
+  return json_resp(match is_ready(&st, &ld) {
+    true => 200,
+    false => 503,
+  }, state_json(&st));
+}
+
+fn log_line(b: &Bytes)
+  intent "NDJSON の 1 行を標準出力へ（末尾の改行 1 つは console.log が付ける）"
+  requires none
+  ensures none
+  effects console
+{
+  let text = b.to_string_utf8().unwrap_or("");
+  let n = text.byte_len();
+  if n > 0 {
+    console.log(&text.as_bytes().slice(0, n - 1).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or(""));
+  }
+}
+
+fn verify_resp(cfg: &Config, ld: &Loaded, iv: &TimeInterval, counts: &mut Counts, body: &Bytes) -> Resp
+  intent "検証の要求を処理する（要求の形・パスが不正なら 400、ファイルが読めなければ 404、検証できたら 200 のレポート）"
+  requires none
+  ensures none
+  effects console, fs
+{
+  return match parse_request(&body) {
+    Err(e) => error_resp(400, &"bad_request"),
+    Ok(comp) => verify_parsed(&cfg, &ld, &iv, &mut counts, &comp),
+  };
+}
+
+fn verify_parsed(cfg: &Config, ld: &Loaded, iv: &TimeInterval, counts: &mut Counts, comp: &Component) -> Resp
+  intent "検証して、累積表と観測ログに記録し、レポートを返す"
+  requires none
+  ensures none
+  effects console, fs
+{
+  let inputs = inputs_new(ld.bundle.clone().unwrap_or(Bytes.new()), ld.revs.clone().unwrap_or(Bytes.new()), ld.lock.clone().unwrap_or(Bytes.new()), ld.allow.clone().unwrap_or(Bytes.new()), ld.policy.clone());
+  match verify_component(&cfg.root, &comp, &inputs, &iv, &cfg.repo) {
+    Err(m) => {
+      return error_resp(404, &"input_error");
+    }
+    Ok(r) => {
+      record_verify(&mut counts, &r.result_name, &r.policy_mode, &r.kind, r.action_num == 2);
+      log_line(&r.observe);
+      return json_resp(200, r.report.clone());
+    }
+  }
+}
+
+fn metrics_resp(cfg: &Config, ld: &Loaded, counts: &Counts) -> Resp
+  intent "累積のメトリクス（NDJSON）。有効な鍵のゲージは、時刻を使えるときだけ"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let (iv, why) = supply_status(&cfg.supply);
+  let wall = clock.unix_seconds().unwrap_or(0);
+  match iv {
+    Some(t) => {
+      let mut out = counts_render(&counts, t.upper_secs);
+      match ld.bundle {
+        Some(bb) => {
+          match parse_trust_bundle(&bb) {
+            Ok(tb) => {
+              out.extend(&keys_gauges(t.upper_secs, active_keys(&tb, &"ci-build", &t), active_keys(&tb, &"release", &t), active_keys(&tb, &"policy-sign", &t)));
+            }
+            Err(e) => {}
+          }
+        }
+        None => {}
+      }
+      return Resp { status: 200, ctype: "application/x-ndjson", body: out };
+    }
+    None => {
+      return Resp { status: 200, ctype: "application/x-ndjson", body: counts_render(&counts, wall) };
+    }
+  }
+}
+
+fn reload_event(ok: Bool) -> Bytes
+  intent "key_reload の観測ログ 1 行（成功は INFO、読み直しても準備未完了なら ERROR）"
+  requires none
+  ensures none
+  effects clock
+{
+  let now = clock.unix_seconds().unwrap_or(0);
+  let o = observe_input(now, match ok {
+    true => "INFO",
+    false => "ERROR",
+  }, match ok {
+    true => "trust material reloaded",
+    false => "trust material reload failed",
+  }, "key_reload", match ok {
+    true => "Verified",
+    false => "PolicyError",
+  }, "enforce", "", "", "", "", "", "", false);
+  return observe_ndjson(&o);
+}
+
+fn route(cfg: &Config, ld: &mut Loaded, counts: &mut Counts, h: &Head, body: &Bytes) -> Resp
+  intent "要求を経路ごとに処理する（検証・読み直しは準備完了のときだけ。読み直しは準備の状態を返す）"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let target = h.target.clone();
+  let method = h.method.clone();
+  if target == "/livez" {
+    if method != "GET" {
+      return error_resp(405, &"method_not_allowed");
+    }
+    return json_resp(200, lit(&"{\"schema_version\":\"1\",\"state\":\"started\"}\n"));
+  }
+  if target == "/readyz" || target == "/v1/status" {
+    if method != "GET" {
+      return error_resp(405, &"method_not_allowed");
+    }
+    let (st, iv) = current_state(&cfg, &ld);
+    if target == "/v1/status" {
+      return json_resp(200, state_json(&st));
+    }
+    return status_resp(&st, &ld);
+  }
+  if target == "/v1/metrics" {
+    if method != "GET" {
+      return error_resp(405, &"method_not_allowed");
+    }
+    return metrics_resp(&cfg, &ld, &counts);
+  }
+  if target == "/v1/reload" {
+    if method != "POST" {
+      return error_resp(405, &"method_not_allowed");
+    }
+    ld = load(&cfg);
+    let (st, iv) = current_state(&cfg, &ld);
+    log_line(&reload_event(is_ready(&st, &ld)));
+    return status_resp(&st, &ld);
+  }
+  if target == "/v1/verify" {
+    if method != "POST" {
+      return error_resp(405, &"method_not_allowed");
+    }
+    let (st, iv) = current_state(&cfg, &ld);
+    if !is_ready(&st, &ld) {
+      return error_resp(503, &"not_ready");
+    }
+    return match iv {
+      Some(t) => verify_resp(&cfg, &ld, &t, &mut counts, &body),
+      None => error_resp(503, &"not_ready"),
+    };
+  }
+  return error_resp(404, &"not_found");
+}
+
+// 要求を読む。失敗は HTTP の状態（400 不正・413 本文が大きい・431 見出しが大きい・501 対応しない形）。
+fn read_request(st: &TcpStream) -> Result<(Head, Bytes), Int>
+  intent "要求の見出しと本文を、上限の内側で読む（本文の後ろに余分なバイトがあれば拒否）"
+  requires none
+  ensures none
+  effects net.server, task.suspend
+{
+  let mut buf = Bytes.new();
+  let mut end = 0 - 1;
+  while end < 0 {
+    if buf.byte_len() > max_head_bytes() {
+      return Err(431);
+    }
+    let d = st.read(4096).map_err(|e| 400)?;
+    if d.byte_len() == 0 {
+      return Err(400);
+    }
+    buf.extend(&d);
+    end = head_end(&buf);
+  }
+  if end > max_head_bytes() {
+    return Err(431);
+  }
+  let head_bytes = buf.slice(0, end).unwrap_or(Bytes.new());
+  let h = parse_head(&head_bytes).map_err(|c| match c {
+    2 => 413,
+    3 => 501,
+    _ => 400,
+  })?;
+  let mut body = buf.slice(end, buf.byte_len()).unwrap_or(Bytes.new());
+  while body.byte_len() < h.content_length {
+    let d = st.read(4096).map_err(|e| 400)?;
+    if d.byte_len() == 0 {
+      return Err(400);
+    }
+    body.extend(&d);
+  }
+  if body.byte_len() != h.content_length || body.byte_len() > max_body_bytes() {
+    return Err(400);
+  }
+  return Ok((h, body));
+}
+
+fn status_error(code: Int) -> Resp
+  intent "読み取りの失敗の応答"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    408 => error_resp(408, &"timeout"),
+    413 => error_resp(413, &"too_large"),
+    431 => error_resp(431, &"headers_too_large"),
+    501 => error_resp(501, &"unsupported"),
+    _ => error_resp(400, &"bad_request"),
+  };
+}
+
+fn is_loopback(host: &String) -> Bool
+  intent "接続元が IPv4 のループバック（127.x.x.x）か"
+  requires none
+  ensures none
+  effects none
+{
+  let b = host.as_bytes();
+  return b.byte_len() > 4 && b.get(0).unwrap_or(0) == 49 && b.get(1).unwrap_or(0) == 50 && b.get(2).unwrap_or(0) == 55 && b.get(3).unwrap_or(0) == 46;
+}
+
+fn serve_one(st: &TcpStream, port: Int, cfg: &Config, ld: &mut Loaded, counts: &mut Counts)
+  intent "接続 1 つを処理する（接続元がループバックでなければ読まずに閉じる。読み書きは 5 秒の上限）"
+  requires none
+  ensures none
+  effects clock, console, fs, net.server, task.spawn, task.suspend
+{
+  let peer_ok = match st.peer_addr() {
+    Ok((host, p)) => is_loopback(&host),
+    Err(e) => false,
+  };
+  if !peer_ok {
+    return;
+  }
+  let resp = match task.timeout(5000, || read_request(&st)) {
+    None => status_error(408),
+    Some(r) => match r {
+      Err(code) => status_error(code),
+      Ok((h, body)) => match host_ok(&h, port) {
+        true => route(&cfg, &mut ld, &mut counts, &h, &body),
+        false => error_resp(403, &"forbidden_host"),
+      },
+    },
+  };
+  let bytes = response(resp.status, &resp.ctype, &resp.body);
+  match task.timeout(5000, || st.write_all(&bytes)) {
+    Some(w) => {}
+    None => {}
+  }
+  match st.shutdown() {
+    Ok(u) => {}
+    Err(e) => {}
+  }
+}
+
+// 待ち受けを始めて、max_requests 個（0 なら無制限）の接続を処理して戻る。戻り値は処理した接続の数。待ち受けのポートは port_file に書く。
+pub fn serve(cfg: &Config) -> Result<Int, String>
+  intent "127.0.0.1 で待ち受け、接続を直列に処理する（起動と準備完了は分離。準備未完了のあいだ検証は断る）"
+  requires none
+  ensures none
+  effects clock, console, fs, net.server, task.spawn, task.suspend
+{
+  if cfg.port < 0 || cfg.port > 65535 {
+    return Err("--port must be between 0 and 65535");
+  }
+  let l = net.listen(&"127.0.0.1", cfg.port, 16).map_err(|e| "cannot listen on 127.0.0.1")?;
+  let port = l.local_port();
+  match cfg.port_file {
+    Some(p) => {
+      let mut text = Bytes.new();
+      text.extend(&lit(&dec_port(port)));
+      text.push(10);
+      write_new(&p, &text).map_err(|e| "the port file could not be written (it may already exist)")?;
+    }
+    None => {}
+  }
+  let mut ld = load(&cfg);
+  let mut counts = counts_new();
+  let mut served = 0;
+  let mut fails = 0;
+  while (cfg.max_requests == 0 || served < cfg.max_requests) && fails < 1000 {
+    match l.accept() {
+      Ok(st) => {
+        fails = 0;
+        served = served + 1;
+        serve_one(&st, port, &cfg, &mut ld, &mut counts);
+      }
+      Err(e) => {
+        fails = fails + 1;
+      }
+    }
+  }
+  return Ok(served);
+}
+
+fn dec_port(p: Int) -> String
+  intent "ポート番号の 10 進"
+  requires none
+  ensures none
+  effects none
+{
+  return dec(p);
+}

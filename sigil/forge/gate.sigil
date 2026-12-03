@@ -1,0 +1,366 @@
+// sigil-orchestra 配備前ゲート（ADR 0076 決定 6.2・段 4）。入出力を持たない純粋な部品。
+// 配備する部品の一覧（配備マニフェスト）を厳格に読み、各部品の検証結果から「配備してよいか」の判定（allow / deny）を作る。
+// 判定は fail-closed: 1 件でも遮断（Block）があれば deny、マニフェストが空・不正なら判定を作らない（実行エラー）。
+//
+// 配備マニフェスト（`deploy-manifest.json`）の形（細則。ADR に文面のない、段 4 で決めた点）:
+//   {"version":"v1","components":[{"name":"<部品名>","artifact":"<相対パス>","attest":"<相対パス>"[,"kind":"<種別>"][,"measured":[{"name":"<依存名>","sha256":"<hex 64>"}…]]}…]}
+//   - 256 KiB・部品 256 件まで。部品名は識別子で重複不可。パスは `--root` からの相対で、先頭の `/`・空の成分・`.`・`..`・NUL・`\\` を含まない。
+//   - `attest` は必須（署名のない成果物は配備前ゲートを通さない。証明の欠落は `Unsigned` ではなくマニフェストの不備）。
+//
+// 判定の JSON（キーは辞書順・空白なし・末尾に改行 1 つ）:
+//   {"command":"gate","components":[{"action":"pass","artifact":{"name":"…","sha256":"…","size":1},"key_id":"…","name":"…","reason":0,"result":{"code":1,"name":"Verified"}}],
+//    "decision":"allow","denied":0,"policy_mode":"enforce","schema_version":"1","verified_at":{"lower":"…","upper":"…"},"warn_expired":false}
+// 終了コード: 0 allow／1 deny／2 マニフェスト・入力・時刻の不備（判定を作れない）。
+
+module forge.gate
+  targets server
+  trust none
+
+use forge.args.split_on;
+use forge.codec.dec;
+use forge.codec.is_ident;
+use forge.codec.is_lower_hex;
+use forge.codec.json_string;
+use forge.codec.lit;
+use forge.deps.MeasuredDep;
+use forge.deps.measured_dep;
+use forge.envelope.array_items;
+use forge.envelope.child;
+use forge.envelope.keys_exactly;
+use forge.envelope.object_fields;
+use forge.envelope.parse_json;
+use forge.envelope.str_field;
+use forge.report.format_rfc3339_utc;
+use forge.report.safe_name;
+
+pub fn max_manifest_bytes() -> Int
+  intent "配備マニフェストの入力サイズの上限（256 KiB）"
+  requires none
+  ensures result == 262144
+  effects none
+{
+  return 262144;
+}
+
+pub fn max_components() -> Int
+  intent "配備マニフェストの部品数の上限（256 件）"
+  requires none
+  ensures result == 256
+  effects none
+{
+  return 256;
+}
+
+pub struct Component {
+  name: String,
+  artifact: String,
+  attest: String,
+  kind: String,
+  measured: List<MeasuredDep>,
+}
+
+pub fn component_new(name: String, artifact: String, attest: String, kind: String, measured: List<MeasuredDep>) -> Component
+  intent "部品を作る（サービスの要求など、マニフェスト以外から）"
+  requires none
+  ensures none
+  effects none
+{
+  return Component { name: name, artifact: artifact, attest: attest, kind: kind, measured: measured };
+}
+
+// --root からの安全な相対パスか（先頭の `/`・空の成分・`.`・`..`・NUL・`\\` を含まない。1,024 バイト以下）。
+pub fn safe_rel(path: &String) -> Bool
+  intent "ルートからの相対パスとして安全か（親への参照・絶対パス・空の成分・制御文字を拒否）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = path.as_bytes();
+  if b.byte_len() == 0 || b.byte_len() > 1024 {
+    return false;
+  }
+  if b.get(0).unwrap_or(0) == 47 {
+    return false;
+  }
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c < 32 || c == 127 || c == 92 {
+      return false;
+    }
+    i = i + 1;
+  }
+  let parts = split_on(&path, 47);
+  let mut k = 0;
+  while k < parts.len() {
+    let p = parts.get(k).map(|v| v.clone()).unwrap_or("");
+    if p.byte_len() == 0 || p == "." || p == ".." {
+      return false;
+    }
+    k = k + 1;
+  }
+  return true;
+}
+
+fn has_name(items: &List<Component>, name: &String) -> Bool
+  intent "同じ名前の部品が既にあるか"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(c) => {
+        if c.name == name.clone() {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn parse_measured_list(v: &JsonValue, idx: Int) -> Result<List<MeasuredDep>, Int>
+  intent "measured の配列（{name, sha256} の並び）を厳格に読む"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array_items(&v, idx).ok_or(2)?;
+  if items.len() > 1024 {
+    return Err(2);
+  }
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let n = items.get(i).map(|x| x + 0).unwrap_or(0 - 1);
+    let f = object_fields(&v, n).ok_or(2)?;
+    if !keys_exactly(&f, &"name,sha256") {
+      return Err(2);
+    }
+    let name = str_field(&v, &f, &"name").ok_or(2)?;
+    let sha = str_field(&v, &f, &"sha256").ok_or(2)?;
+    if !is_ident(&name, 256) || sha.byte_len() != 64 || !is_lower_hex(&sha) {
+      return Err(2);
+    }
+    out.push(measured_dep(name, sha));
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+// 部品 1 つ（JSON のオブジェクト）を厳格に読む。マニフェストの 1 要素と、サービスの検証要求が共有する。
+fn parse_component(v: &JsonValue, n: Int) -> Result<Component, Int>
+  intent "部品 1 つの JSON を厳格に読む（失敗は番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let cf = object_fields(&v, n).ok_or(2)?;
+  let has_kind = child(&cf, &"kind").is_some();
+  let has_measured = child(&cf, &"measured").is_some();
+  let want = match has_kind {
+    true => match has_measured {
+      true => "name,artifact,attest,kind,measured",
+      false => "name,artifact,attest,kind",
+    },
+    false => match has_measured {
+      true => "name,artifact,attest,measured",
+      false => "name,artifact,attest",
+    },
+  };
+  if !keys_exactly(&cf, &want) {
+    return Err(2);
+  }
+  let name = str_field(&v, &cf, &"name").ok_or(2)?;
+  let artifact = str_field(&v, &cf, &"artifact").ok_or(2)?;
+  let attest = str_field(&v, &cf, &"attest").ok_or(2)?;
+  let kind = match has_kind {
+    true => str_field(&v, &cf, &"kind").ok_or(2)?,
+    false => "",
+  };
+  if !is_ident(&name, 256) || (has_kind && !is_ident(&kind, 128)) {
+    return Err(2);
+  }
+  if !safe_rel(&artifact) || !safe_rel(&attest) {
+    return Err(5);
+  }
+  let measured = match has_measured {
+    true => parse_measured_list(&v, child(&cf, &"measured").ok_or(2)?)?,
+    false => List.new(),
+  };
+  return Ok(Component { name: name, artifact: artifact, attest: attest, kind: kind, measured: measured });
+}
+
+pub fn parse_request(data: &Bytes) -> Result<Component, Int>
+  intent "検証要求の本文（部品 1 つの JSON）を厳格に読む（上限は 256 KiB のマニフェストと同じ読み方。失敗は番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_manifest_bytes()).map_err(|e| 2)?;
+  return parse_component(&v, v.root());
+}
+
+// 失敗の番号: 1 上限超過 2 形・値の不正 3 部品がない 4 部品名の重複 5 パスが不正。
+pub fn parse_manifest(data: &Bytes) -> Result<List<Component>, Int>
+  intent "配備マニフェストを厳格に読む（失敗は番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_manifest_bytes()).map_err(|e| 2)?;
+  if data.byte_len() > max_manifest_bytes() {
+    return Err(1);
+  }
+  let f = object_fields(&v, v.root()).ok_or(2)?;
+  if !keys_exactly(&f, &"version,components") {
+    return Err(2);
+  }
+  if str_field(&v, &f, &"version").ok_or(2)? != "v1" {
+    return Err(2);
+  }
+  let items = array_items(&v, child(&f, &"components").ok_or(2)?).ok_or(2)?;
+  if items.len() == 0 {
+    return Err(3);
+  }
+  if items.len() > max_components() {
+    return Err(1);
+  }
+  let mut out = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let n = items.get(i).map(|x| x + 0).unwrap_or(0 - 1);
+    let c = parse_component(&v, n)?;
+    if has_name(&out, &c.name) {
+      return Err(4);
+    }
+    out.push(c);
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+pub fn manifest_error_text(code: Int) -> String
+  intent "マニフェストの失敗の固定の文言"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    1 => "deploy manifest exceeds the size or component limit",
+    2 => "deploy manifest is malformed",
+    3 => "deploy manifest has no components",
+    4 => "deploy manifest has a duplicate component name",
+    _ => "deploy manifest has an unsafe artifact or attest path",
+  };
+}
+
+pub struct Verdicts {
+  name: String,
+  artifact_name: String,
+  sha256: String,
+  size: Int,
+  key_id: String,
+  reason: Int,
+  result_code: Int,
+  result_name: String,
+  action: String,
+}
+
+pub fn component_verdict(name: String, artifact_name: String, sha256: String, size: Int, key_id: String, reason: Int, result_code: Int, result_name: String, action: String) -> Verdicts
+  intent "1 部品の判定結果をまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  return Verdicts { name: name, artifact_name: artifact_name, sha256: sha256, size: size, key_id: key_id, reason: reason, result_code: result_code, result_name: result_name, action: action };
+}
+
+pub fn denied_count(items: &List<Verdicts>) -> Int
+  intent "遮断（block）の部品の数"
+  requires none
+  ensures none
+  effects none
+{
+  let mut n = 0;
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(c) => {
+        if c.action == "block" {
+          n = n + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return n;
+}
+
+pub fn decision_json(items: &List<Verdicts>, policy_mode: &String, warn_expired: Bool, lower_secs: Int, upper_secs: Int) -> Bytes
+  intent "配備前ゲートの判定の JSON（遮断が 1 件でもあれば deny）"
+  requires none
+  ensures none
+  effects none
+{
+  let denied = denied_count(&items);
+  let mut out = Bytes.new();
+  out.extend(&lit(&"{\"command\":\"gate\",\"components\":["));
+  let mut i = 0;
+  while i < items.len() {
+    if i > 0 {
+      out.push(44);
+    }
+    match items.get(i) {
+      Some(c) => {
+        out.extend(&lit(&"{\"action\":"));
+        out.extend(&json_string(&c.action));
+        out.extend(&lit(&",\"artifact\":{\"name\":"));
+        out.extend(&json_string(&safe_name(&c.artifact_name)));
+        out.extend(&lit(&",\"sha256\":"));
+        out.extend(&json_string(&c.sha256));
+        out.extend(&lit(&",\"size\":"));
+        out.extend(&lit(&dec(c.size)));
+        out.extend(&lit(&"},\"key_id\":"));
+        out.extend(&json_string(&c.key_id));
+        out.extend(&lit(&",\"name\":"));
+        out.extend(&json_string(&safe_name(&c.name)));
+        out.extend(&lit(&",\"reason\":"));
+        out.extend(&lit(&dec(c.reason)));
+        out.extend(&lit(&",\"result\":{\"code\":"));
+        out.extend(&lit(&dec(c.result_code)));
+        out.extend(&lit(&",\"name\":"));
+        out.extend(&json_string(&c.result_name));
+        out.extend(&lit(&"}}"));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.extend(&lit(&"],\"decision\":"));
+  out.extend(&json_string(&match denied == 0 {
+    true => "allow",
+    false => "deny",
+  }));
+  out.extend(&lit(&",\"denied\":"));
+  out.extend(&lit(&dec(denied)));
+  out.extend(&lit(&",\"policy_mode\":"));
+  out.extend(&json_string(&policy_mode));
+  out.extend(&lit(&",\"schema_version\":\"1\",\"verified_at\":{\"lower\":"));
+  out.extend(&json_string(&format_rfc3339_utc(lower_secs)));
+  out.extend(&lit(&",\"upper\":"));
+  out.extend(&json_string(&format_rfc3339_utc(upper_secs)));
+  out.extend(&lit(&"},\"warn_expired\":"));
+  out.extend(&lit(&match warn_expired {
+    true => "true",
+    false => "false",
+  }));
+  out.push(125);
+  out.push(10);
+  return out;
+}

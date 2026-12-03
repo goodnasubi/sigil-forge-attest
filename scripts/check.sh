@@ -7,8 +7,9 @@
 #   5. 段 1 の試験（sigil/forgetest/coretest.sigil）を、評価器とネイティブ出力（Linux x86-64 で cc がある場合）の両方で実行し、どちらも 0（全部通った）であること。
 #   6. 段 2 の実行試験（tools/cli_e2e.py）: 鍵保管・チャンク SHA-256・CLI を、評価器とネイティブ出力で通し、結果が一致すること。
 #   7. 段 3 の模擬 CI・段階移行試験（tools/ci_stage3_e2e.py）: 実運用形式・CI 3 段階・隔離構成・warn→enforce・観測契約を、評価器とネイティブ出力で通し、結果が一致すること。
-#   8. 変異試験: 実装を意図的に壊したとき、試験が落ちること（試験の検出力の確認。tools/mutation_check.py）。
-# 使い方: scripts/check.sh   （環境変数: SIGIL_BIN, SIGIL_SRC, CHECK_NATIVE=0 でネイティブを省く, CHECK_MUTATION=0 で変異試験を省く, CHECK_E2E=0 で段 2 の実行試験を省く, CHECK_STAGE3=0 で段 3 の試験を省く, CHECK_EVAL=0 で評価器の実行を省く）
+#   8. 段 4 の試験（tools/stage4_e2e.py）: 時刻の供給（fail-closed）・メトリクス・ready・gate・serve を、評価器とネイティブ出力で通し、結果が一致すること。
+#   9. 変異試験: 実装を意図的に壊したとき、試験が落ちること（試験の検出力の確認。tools/mutation_check.py）。
+# 使い方: scripts/check.sh   （環境変数: SIGIL_BIN, SIGIL_SRC, CHECK_NATIVE=0 でネイティブを省く, CHECK_MUTATION=0 で変異試験を省く, CHECK_E2E=0 で段 2 の実行試験を省く, CHECK_STAGE3=0 で段 3 の試験を省く, CHECK_STAGE4=0 で段 4 の試験を省く, CHECK_EVAL=0 で評価器の実行を省く）
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -94,7 +95,15 @@ if [[ "${CHECK_STAGE3:-1}" == "1" ]]; then
   tail -n 1 "$TMP/stage3.log" | sed 's/^/ok: /'
 fi
 
-# 8. 変異試験
+# 8. 段 4 の試験（時刻の供給・メトリクス・ready・gate・serve。serve は 127.0.0.1 の空きポートで待ち受ける）
+if [[ "${CHECK_STAGE4:-1}" == "1" ]]; then
+  S4_ARGS=()
+  [[ "$NATIVE" == "1" ]] || S4_ARGS+=(--no-native)
+  python3 tools/stage4_e2e.py "$SIGIL" "${S4_ARGS[@]}" > "$TMP/stage4.log" 2>&1 || { cat "$TMP/stage4.log" >&2; fail "段 4 の試験"; }
+  tail -n 1 "$TMP/stage4.log" | sed 's/^/ok: /'
+fi
+
+# 9. 変異試験
 if [[ "${CHECK_MUTATION:-1}" == "1" ]]; then
   python3 tools/mutation_check.py "$SIGIL" > "$TMP/mut.log" 2>&1 || { cat "$TMP/mut.log" >&2; fail "変異試験（壊した実装で試験が落ちない）"; }
   tail -n 1 "$TMP/mut.log" | sed 's/^/ok: /'
