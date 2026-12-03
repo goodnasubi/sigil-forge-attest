@@ -218,26 +218,28 @@ fn metrics_resp(cfg: &Config, ld: &Loaded, counts: &Counts) -> Resp
   ensures none
   effects clock, fs
 {
-  let now = clock.unix_seconds().unwrap_or(0);
-  let mut out = counts_render(&counts, now);
   let (iv, why) = supply_status(&cfg.supply);
+  let wall = clock.unix_seconds().unwrap_or(0);
   match iv {
     Some(t) => {
+      let mut out = counts_render(&counts, t.upper_secs);
       match ld.bundle {
         Some(bb) => {
           match parse_trust_bundle(&bb) {
             Ok(tb) => {
-              out.extend(&keys_gauges(now, active_keys(&tb, &"ci-build", &t), active_keys(&tb, &"release", &t), active_keys(&tb, &"policy-sign", &t)));
+              out.extend(&keys_gauges(t.upper_secs, active_keys(&tb, &"ci-build", &t), active_keys(&tb, &"release", &t), active_keys(&tb, &"policy-sign", &t)));
             }
             Err(e) => {}
           }
         }
         None => {}
       }
+      return Resp { status: 200, ctype: "application/x-ndjson", body: out };
     }
-    None => {}
+    None => {
+      return Resp { status: 200, ctype: "application/x-ndjson", body: counts_render(&counts, wall) };
+    }
   }
-  return Resp { status: 200, ctype: "application/x-ndjson", body: out };
 }
 
 fn reload_event(ok: Bool) -> Bytes

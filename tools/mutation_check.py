@@ -72,6 +72,38 @@ MUTATIONS = [
     ("forge/verify.sigil", "  // 2. 信頼束・時刻・失効一覧・依存の表（", "  if envelope.is_none() {\n    return Err(fail(Verdict.Unsigned, 0, \"\", \"\"));\n  }\n  // 2. 信頼束・時刻・失効一覧・依存の表（", "証明がなくても、信頼束・時刻・失効一覧の検証を先に行う（fail-closed）"),
 ]
 
+# 段 4（時刻の供給・メトリクス・gate・serve）の変異。(ファイル, 元の記述, 壊した記述, 守っている規則, 落ちるべき場面)。
+# 段 4 の試験（tools/stage4_e2e.py）を評価器だけで、その場面について動かして、落ちる（0 以外を返す）ことを確かめる。
+STAGE4_MUTATIONS = [
+    ("forge/timesrc.sigil", "if bound > max_bound_ns() {", "if false {", "誤差の上限 500 ms を超える供給は使わない", "time_supply"),
+    ("forge/timesrc.sigil", "if bound != (hi - lo + 1) / 2 {", "if false {", "bound_ns は区間の半幅と一致する", "time_supply"),
+    ("forge/timesrc.sigil", "let upper = (hi + 999999999) / 1000000000;", "let upper = hi / 1000000000;", "上端は切り上げ（外向きの丸め）", "time_supply"),
+    ("forge/timesrc.sigil", "wall_now <= iv.upper_secs + max_skew_secs()", "true", "古い供給の再利用を拒否する", "time_supply"),
+    ("forge/timesrc.sigil", "iv.lower_secs - max_skew_secs() <= wall_now", "true", "未来の供給を拒否する", "time_supply"),
+    ("forge/gate.sigil", "p == \".\" || p == \"..\"", "p == \".\"", "マニフェストのパスの .. を拒否する", "gate"),
+    ("forge/gate.sigil", "if has_name(&out, &c.name) {", "if false {", "部品名の重複を拒否する", "gate"),
+    ("forge/metrics.sigil", "  return \"other\";\n}\n\npub fn block_reason", "  return kind.clone();\n}\n\npub fn block_reason", "種別のラベルは固定の値に丸める（カーディナリティ）", "metrics"),
+    ("forge/httpmini.sigil", "return host.as_bytes() == a || host.as_bytes() == b;", "return true;", "Host はループバックの名前とポートだけ受ける", "serve"),
+]
+
+
+def run_stage4(sigil, root, m):
+    f, a, b, why, scenario = m
+    with tempfile.TemporaryDirectory() as tmp:
+        work = os.path.join(tmp, "sigil")
+        shutil.copytree(root, work)
+        p = os.path.join(work, f)
+        s = open(p, encoding="utf-8").read()
+        if a not in s:
+            return (m, "MISSING")
+        open(p, "w", encoding="utf-8").write(s.replace(a, b, 1))
+        env = dict(os.environ, FORGE_SIG_ROOT=work)
+        tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stage4_e2e.py")
+        r = subprocess.run([sys.executable, tool, sigil, "--no-native", "--only", scenario], env=env, capture_output=True, text=True, timeout=3000)
+        if "Traceback" in r.stderr and "Fail" not in r.stderr and "check(" not in r.stderr:
+            return (m, "BUILD_ERR: " + r.stderr[-300:])
+        return (m, "0" if r.returncode == 0 else "FAILED")
+
 
 def run_one(sigil, root, can_native, m):
     f, a, b, why = m
@@ -109,6 +141,15 @@ def main():
                 bad.append("変異の元の記述が見つからない（実装を変えたら tools/mutation_check.py も直す）: %s: %s" % (m[0], m[1]))
             elif out.startswith("BUILD_ERR") or out == "NO_OUTPUT":
                 bad.append("変異の複製が動かない: %s: %s: %s" % (m[0], m[1], out))
+            elif out == "0":
+                survived.append((m[0], m[1], m[3]))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for m, out in ex.map(lambda m: run_stage4(sigil, root, m), STAGE4_MUTATIONS):
+            applied += 1
+            if out == "MISSING":
+                bad.append("段 4 の変異の元の記述が見つからない: %s: %s" % (m[0], m[1]))
+            elif out.startswith("BUILD_ERR"):
+                bad.append("段 4 の変異の複製が動かない: %s: %s: %s" % (m[0], m[1], out))
             elif out == "0":
                 survived.append((m[0], m[1], m[3]))
     if bad:

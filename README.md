@@ -9,7 +9,7 @@
 
 ## 状態
 
-[ADR 0076](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0076-forge-attest.md) の決定 7 の段 1「純粋な核」、段 2「鍵保管とローカル CLI」、段 3「依存チェックと CI 連携」を実装した。段 1 は副作用を持たない（`effects none`）検証の意味論、段 2 はファイル境界（`store`）・レポート（`report`）・引数（`args`）・CLI（`cli`）、段 3 は依存ロック表・許可表の実運用形式（署名付き許可表を含む）・観測ログ契約（`observe`）・CI 3 段階ワークフロー雛形（`templates/ci/forge-attest-pipeline.yml`）と `warn` → `enforce` 段階移行の運用試験である。観測・時刻・検証サービスの本格統合（段 4）、公開前の検証（段 5）は含まない。
+[ADR 0076](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0076-forge-attest.md) の決定 7 の段 1「純粋な核」、段 2「鍵保管とローカル CLI」、段 3「依存チェックと CI 連携」、段 4「観測・時刻・検証サービス」を実装した。段 1 は副作用を持たない（`effects none`）検証の意味論、段 2 はファイル境界（`store`）・レポート（`report`）・引数（`args`）・CLI（`cli`）、段 3 は依存ロック表・許可表の実運用形式（署名付き許可表を含む）・観測ログ契約（`observe`）・CI 3 段階ワークフロー雛形（`templates/ci/forge-attest-pipeline.yml`）と `warn` → `enforce` 段階移行の運用試験である。公開前の検証（段 5。ファジング・上限試験・G2 の記録）は含まない。
 
 ## 構成（`sigil/forge/`）
 
@@ -57,6 +57,27 @@ forge-attest check-deps --lock L --allowlist W (--attest F | --dep name,source,p
 - `--observe-log FILE` により、`sigil-argus-observe` 契約（ADR 0076 決定 4.2・ADR 0067 決定 2）に沿った NDJSON 観測ログを出力する。
 - 模擬 CI・段階移行試験（`tools/ci_stage3_e2e.py`）で、実運用形式、未署名・出所不明依存・ハッシュ不一致の検出、PR ジョブの鍵隔離、`warn` → `enforce` の段階 A〜C（期限切れ自動 `enforce` 化を含む）と観測出力を、評価器とネイティブ出力の両方で実行し結果が一致することを確かめる。
 
+## 段 4: 観測・時刻・検証サービス（`sigil/forge/timesrc`・`metrics`・`ready`・`gate`・`httpmini`・`service`）
+
+```bash
+forge-attest ready --trust-bundle B --revocations R --time-supply S [--metrics-log F] [--report F]
+forge-attest gate  --manifest M --root DIR --trust-bundle B --revocations R --lock L --allowlist W --time-supply S [--policy P] [--repo O/R] [--report F] [--observe-log F] [--metrics-log F]
+forge-attest serve --root DIR --trust-bundle B --revocations R --lock L --allowlist W --time-supply S [--policy P] [--repo O/R] [--port N] [--port-file F] [--max-requests N]
+```
+
+- **時刻（sigil-hourglass-time。ADR 0074 決定 5）**: `--time-supply FILE` は、hourglass-time が書き出す供給の記録（JSON: `version "v1"`・`status "available"`・`lower_ns`・`upper_ns`・`bound_ns`）だけを時刻の源とする。同期していない（`status "unavailable"`）・誤差が 500 ms を超える・`bound_ns` が区間の半幅 `(upper-lower+1)/2` と合わない・値が範囲外・未知のキー・壊れた JSON・記録が壁時計から 300 秒を超えて離れている（古い記録の再利用）は、すべて fail-closed（終了コード 2、標準出力は空）。区間は外向きに丸める（下端は切り捨て、上端は切り上げ）。`sign`・`verify`・`check-deps`・`ready`・`gate`・`serve` が受け付け、他の時刻の旗（`--time-lower`/`--time-upper`/`--clock-error`）とは併用できない。`serve` は `--time-supply` が必須で、壁時計の旗は受けない。
+- **観測（sigil-argus-observe。ADR 0067 決定 2・3）**: `--observe-log` の NDJSON（段 3）に加え、`--metrics-log FILE` で `forge_attest_verifications_total`（counter。ラベルは `artifact_kind`・`component`・`policy_mode`・`result` と、遮断のときの `reason`）・`forge_attest_trusted_keys_active`（gauge。`scope` ごと）を NDJSON（キーは辞書順・ラベルは 10 個以内）で出す。種別は固定の 7 値以外を `other` に潰してカーディナリティを抑える。鍵・パス・成果物の中身は出さない（試験で、秘密鍵のバイト・16 進・base64 がログ・メトリクス・レポート・標準出力に出ないことを確かめる）。
+- **ready（起動と準備完了の分離）**: `ready` は、時刻・信頼束・失効一覧が使えるときだけ `ready`（終了コード 0）、それ以外は `started`（1。`reason` に `time`・`trust_bundle`・`revocations`）。`serve` は、起動（`/livez`、常に 200）と準備完了（`/readyz`、使えなければ 503）を分け、準備未完了のあいだ検証と読み直しは 503 で断る。時刻が戻れば再起動なしで準備完了に戻る。
+- **gate（sigil-orchestra の配備前ゲート）**: 配備マニフェスト（JSON。`{"version":"v1","components":[{"name","artifact","attest"[,"kind"][,"measured"]}]}`。256 KiB・256 部品まで。名前は識別子で重複不可。パスは `--root` からの相対で `/`・`.`・`..`・`\\` を含まない）の全部品を検証し、1 部品でも遮断なら `deny`（終了コード 1）、全部通れば `allow`（0）。マニフェストの不備・時刻なしは 2（判定しない）。成果物と証明は symlink を追わずに開く。
+- **serve（ローカル検証照会サービス）**: `127.0.0.1` だけで待ち受ける（アドレスを指定する旗はない）。接続元がループバックでなければ読まずに閉じ、`Host` は `127.0.0.1:<ポート>`／`localhost:<ポート>` だけを受ける（403）。経路: `GET /livez`・`GET /readyz`・`GET /v1/status`・`POST /v1/verify`（本文は部品 1 つの JSON）・`POST /v1/reload`（信頼束等の読み直し。`key_reload` の観測ログ）・`GET /v1/metrics`。要求のヘッダは 8 KiB（431）・本文は 4 KiB（413）まで、`Transfer-Encoding`/`Expect`/`Upgrade` は 501、読み書きは 5 秒の上限。応答は `Connection: close`・`Cache-Control: no-store`・`X-Content-Type-Options: nosniff`。観測ログは標準出力に NDJSON で出す。`--port-file` に実際のポートを（排他的に）書く。`--max-requests N` で N 接続後に終了する（0 は無制限）。
+- 試験（`tools/stage4_e2e.py`）は、時刻の供給の fail-closed の各場合・外向きの丸め・メトリクスの形と正規化と秘密の不在・ready の各状態・gate の allow／deny／不正マニフェスト／symlink・serve の全経路（Host 検査・大きさの上限・準備未完了の 503・復帰）を、評価器とネイティブ出力の両方で実行し、結果（終了コード・出力・生成ファイル・サービスの応答）が一致することを確かめる。変異試験にも段 4 の変異（誤差の上限・丸め・鮮度・パス・Host 検査・ラベルの丸め）を加えた。
+
+### 細則（レビューで確かめてほしい取り決め）
+
+- 供給の記録の形式（上記のキー）と、鮮度の許容 300 秒は、本リポジトリでの取り決め。hourglass-time 側の書き出しの形式が決まっていれば合わせる。
+- 準備完了の判定は、時刻・信頼束・失効一覧が使えることだけ。`release` 鍵が 0 本でも `ready` だが、`forge_attest_trusted_keys_active{scope="release"}` が 0 になる（警報はこの値で張る）。
+- サービスは直列（同時 1 接続）。メトリクスの `ts` は、時刻が使えるときは供給の上端（秒）、使えないときだけ壁時計。
+
 ## 検査
 
 ```bash
@@ -67,7 +88,7 @@ python3 -m pip install cryptography==50.0.2   # 固定ベクタの独立計算
 scripts/check.sh            # SIGIL_SRC=<sigil のチェックアウト> で場所を変えられる
 ```
 
-`scripts/check.sh` は、固定先の確認、整形・検査、固定ベクタの照合、試験（評価器とネイティブ）、段 2 の実行試験、段 3 の模擬 CI・段階移行試験、変異試験を行う。CI（`.github/workflows/ci.yml`）も同じスクリプトを実行する。
+`scripts/check.sh` は、固定先の確認、整形・検査、固定ベクタの照合、試験（評価器とネイティブ）、段 2 の実行試験、段 3 の模擬 CI・段階移行試験、段 4 の試験、変異試験を行う。CI（`.github/workflows/ci.yml`）も同じスクリプトを実行する。
 
 - **固定ベクタ**（`sigil/forgetest/vectors.sigil`）は、Sigil の実装とは独立に Python（`tools/gen_vectors.py`。hashlib と cryptography）が計算し、手で編集しない。正規化 JSON・署名の対象・署名（RFC 6979 の決定的な署名。Sigil の出力とバイト単位で一致する）・`key_id`・暦と、正常・改ざん・失効・期限・時刻・依存・ポリシーの各場面（99 件）を含む。`python3 tools/gen_vectors.py --check` で、コミットしたファイルが生成器の出力と一致することを確かめる。
 - **試験**（`sigil/forgetest/coretest.sigil`）は、固定ベクタに加えて、入力サイズ・件数の上限の境界（証明 256 KiB・依存 1,024 件・信頼束 512 KiB/256 鍵・失効一覧 1,024 件・表 512 KiB/1,024 件）、検証結果 7 分類と 3 つの動作の網羅、判定表（7 分類 × `warn`・`enforce`）、`warn` の 90 日と期限切れの自動 `enforce`、UTC 誤差区間の境界、取得元の接頭辞の境界を確かめる。落ちたときは「グループ × 10000 + 項目」を返す。
