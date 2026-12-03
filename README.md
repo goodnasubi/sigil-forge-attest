@@ -78,6 +78,12 @@ forge-attest serve --root DIR --trust-bundle B --revocations R --lock L --allowl
 - 準備完了の判定は、時刻・信頼束・失効一覧が使えることだけ。`release` 鍵が 0 本でも `ready` だが、`forge_attest_trusted_keys_active{scope="release"}` が 0 になる（警報はこの値で張る）。
 - サービスは直列（同時 1 接続）。メトリクスの `ts` は、時刻が使えるときは供給の上端（秒）、使えないときだけ壁時計。
 
+## 段 5: 公開前の検証（`sigil/forgetest/fuzztest.sigil`・`tools/ct_boundary_audit.py`・`docs/g2-record.md`・`docs/g3-items.md`）
+
+- **ファジング・上限試験**（`sigil/forgetest/fuzztest.sigil`、ADR 0076 決定 7）: 壊れた証明 JSON・巨大入力・不正な DER 署名・大量の依存表を、決定的な疑似乱数で作り、固まらない・落ちない・署名を迂回して `Verified` にならないことを確かめる。評価器とネイティブ出力で同じ結果（0）を要求する。`std` の `json.parse` はメンバー数に対して二乗時間なので、`forge.envelope.members_ok`（メンバー 32 個・深さ 64 まで）を事前に通す。
+- **定数時間境界**（`tools/ct_boundary_audit.py`）: `std.crypto` の使用箇所と、秘密を扱う関数の本体を静的に確かめる（壊した複製 6 通りの検出つき）。`sigil test --ct` は署名を扱う関数では現在通らない（`docs/g2-record.md`）。
+- **G2 の記録**（`docs/g2-record.md`）は、ADR 0076 の補足へ転記する本文。**G3 の提示項目**（`docs/g3-items.md`）は、鍵保管・CI 署名ジョブの隔離・`warn` 期限の運用・外部の透明性ログの要否を整理したもので、外部公開の判断は所有者の番（本 PR のマージ条件）。
+
 ## 検査
 
 ```bash
@@ -88,7 +94,7 @@ python3 -m pip install cryptography==50.0.2   # 固定ベクタの独立計算
 scripts/check.sh            # SIGIL_SRC=<sigil のチェックアウト> で場所を変えられる
 ```
 
-`scripts/check.sh` は、固定先の確認、整形・検査、固定ベクタの照合、試験（評価器とネイティブ）、段 2 の実行試験、段 3 の模擬 CI・段階移行試験、段 4 の試験、変異試験を行う。CI（`.github/workflows/ci.yml`）も同じスクリプトを実行する。
+`scripts/check.sh` は、固定先の確認、整形・検査、固定ベクタの照合、試験（評価器とネイティブ）、段 2 の実行試験、段 3 の模擬 CI・段階移行試験、段 4 の試験、段 5 の試験（定数時間境界の静的確認・ファジング・上限。評価器は長いので `CHECK_FUZZ_EVAL=0` で省ける）、変異試験を行う。CI（`.github/workflows/ci.yml`）も同じスクリプトを実行する。
 
 - **固定ベクタ**（`sigil/forgetest/vectors.sigil`）は、Sigil の実装とは独立に Python（`tools/gen_vectors.py`。hashlib と cryptography）が計算し、手で編集しない。正規化 JSON・署名の対象・署名（RFC 6979 の決定的な署名。Sigil の出力とバイト単位で一致する）・`key_id`・暦と、正常・改ざん・失効・期限・時刻・依存・ポリシーの各場面（99 件）を含む。`python3 tools/gen_vectors.py --check` で、コミットしたファイルが生成器の出力と一致することを確かめる。
 - **試験**（`sigil/forgetest/coretest.sigil`）は、固定ベクタに加えて、入力サイズ・件数の上限の境界（証明 256 KiB・依存 1,024 件・信頼束 512 KiB/256 鍵・失効一覧 1,024 件・表 512 KiB/1,024 件）、検証結果 7 分類と 3 つの動作の網羅、判定表（7 分類 × `warn`・`enforce`）、`warn` の 90 日と期限切れの自動 `enforce`、UTC 誤差区間の境界、取得元の接頭辞の境界を確かめる。落ちたときは「グループ × 10000 + 項目」を返す。

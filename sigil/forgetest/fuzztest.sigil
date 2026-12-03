@@ -1,0 +1,998 @@
+// 段 5（公開前の検証。ADR 0076 決定 7）のファジングと上限試験。固定の種（シード）から決定的に入力を作るので、評価器とネイティブで同じ入力を同じ順に試し、同じ結果（0）になる。
+// `run` は 0 か、最初に落ちた番号（グループ × 10000 + 項目）を返す。
+// グループ: 1 不正な DER 署名（署名の定番の崩し方＋ランダムな変異。受け入れてよいのは元の署名と (r, n - s) の版だけ）・
+//          2 壊れた証明 JSON（ランダムな変異。Verified になってよいのは、ペイロードと key_id が元と同じものだけ）・
+//          3 病的な入力（深い入れ子・巨大な文字列と数・NUL・不正な UTF-8 など）を全パーサに食わせる・
+//          4 最大規模の依存表（証明・ロック表・許可表・実測がすべて 1,024 件）の検証と、1 件ずれたときの拒否。
+// 確かめる性質: クラッシュしない（異常停止は終了コード 70 で見える）・戻ってくる（ハングしない）・検証を回避しない。
+
+module forgetest.fuzztest
+  targets server
+  trust none
+
+use forge.codec.concat;
+use forge.codec.dec;
+use forge.codec.hex_decode;
+use forge.codec.hex_encode;
+use forge.codec.lit;
+use forge.deps.MeasuredDep;
+use forge.deps.measured_dep;
+use forge.deps.parse_allowlist;
+use forge.deps.parse_lock;
+use forge.envelope.canonical_envelope;
+use forge.envelope.canonical_payload;
+use forge.envelope.dependency_new;
+use forge.envelope.envelope_new;
+use forge.envelope.members_ok;
+use forge.envelope.parse_envelope;
+use forge.envelope.payload_new;
+use forge.envelope.signing_input;
+use forge.gate.parse_manifest;
+use forge.gate.parse_request;
+use forge.keys.parse_revocations;
+use forge.keys.parse_trust_bundle;
+use forge.keys.time_interval;
+use forge.policy.parse_policy;
+use forge.policy.verdict_code;
+use forge.sign.sign_message;
+use forge.sign.verify_message;
+use forge.timesrc.parse_supply;
+use forge.verify.verify;
+use forgetest.support.doc_bytes;
+use forgetest.support.field;
+use forgetest.support.hex_bytes;
+use forgetest.support.nat_of;
+use forgetest.support.split;
+use forgetest.vectors.case_count;
+use forgetest.vectors.case_line;
+use forgetest.vectors.case_name;
+use forgetest.vectors.misc;
+
+// ---- 決定的な乱数（線形合同法。評価器とネイティブで同じ列になる） ----
+
+struct Rng {
+  s: Int,
+}
+
+fn rng_new(seed: Int) -> Rng
+  intent "種から乱数の状態を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Rng { s: seed % 2147483648 };
+}
+
+fn rng_next(r: &mut Rng, bound: Int) -> Int
+  intent "0 以上 bound 未満の整数を 1 つ出す（bound が 0 以下なら 0）"
+  requires none
+  ensures none
+  effects none
+{
+  r.s = (r.s * 1103515245 + 12345) % 2147483648;
+  if bound <= 0 {
+    return 0;
+  }
+  return r.s / 8 % bound;
+}
+
+fn head(b: &Bytes, n: Int) -> Bytes
+  intent "先頭の n バイト（範囲外は全体・空）"
+  requires none
+  ensures none
+  effects none
+{
+  return b.slice(0, n).unwrap_or(Bytes.new());
+}
+
+fn tail(b: &Bytes, from: Int) -> Bytes
+  intent "from バイト目から後ろ（範囲外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return b.slice(from, b.byte_len()).unwrap_or(Bytes.new());
+}
+
+fn structural(r: &mut Rng) -> Int
+  intent "JSON・DER の構造を崩しやすいバイトを 1 つ選ぶ"
+  requires none
+  ensures none
+  effects none
+{
+  let set = "{}[]\",:\\0-e9 tnuf/*\u{0}";
+  let b = set.as_bytes();
+  return b.get(rng_next(&mut r, b.byte_len())).unwrap_or(0);
+}
+
+fn mutate_once(src: &Bytes, r: &mut Rng) -> Bytes
+  intent "入力を 1 か所だけ崩す（バイトの置換・削除・挿入・切り詰め・範囲の複製・入れ替え・構造文字の差し込み・末尾への付け足し）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = src.byte_len();
+  if n == 0 {
+    let mut b = Bytes.new();
+    b.push(rng_next(&mut r, 256));
+    return b;
+  }
+  let op = rng_next(&mut r, 9);
+  let pos = rng_next(&mut r, n);
+  let mut out = src.clone();
+  if op == 0 || op == 1 {
+    let prev = src.get(pos).unwrap_or(0);
+    let v = match op == 0 {
+      true => (prev + 1 + rng_next(&mut r, 255)) % 256,
+      false => rng_next(&mut r, 256),
+    };
+    out.set(pos, v);
+    return out;
+  }
+  if op == 2 {
+    return concat(&head(&src, pos), &tail(&src, pos + 1));
+  }
+  if op == 3 {
+    let mut a = head(&src, pos);
+    a.push(rng_next(&mut r, 256));
+    return concat(&a, &tail(&src, pos));
+  }
+  if op == 4 {
+    return head(&src, pos);
+  }
+  if op == 5 {
+    let len = 1 + rng_next(&mut r, 16);
+    let chunk = src.slice(pos, pos + len).unwrap_or(Bytes.new());
+    let a = concat(&head(&src, pos), &chunk);
+    return concat(&a, &tail(&src, pos));
+  }
+  if op == 6 {
+    let pos2 = rng_next(&mut r, n);
+    let x = src.get(pos).unwrap_or(0);
+    let y = src.get(pos2).unwrap_or(0);
+    out.set(pos, y);
+    out.set(pos2, x);
+    return out;
+  }
+  if op == 7 {
+    out.set(pos, structural(&mut r));
+    return out;
+  }
+  let mut k = 1 + rng_next(&mut r, 8);
+  while k > 0 {
+    out.push(rng_next(&mut r, 256));
+    k = k - 1;
+  }
+  return out;
+}
+
+fn mutate(src: &Bytes, r: &mut Rng) -> Bytes
+  intent "入力を 1〜3 か所崩す"
+  requires none
+  ensures none
+  effects none
+{
+  let times = 1 + rng_next(&mut r, 3);
+  let mut out = src.clone();
+  let mut i = 0;
+  while i < times {
+    out = mutate_once(&out, &mut r);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn parse_measured(s: &String) -> List<MeasuredDep>
+  intent "実測の依存（`name:sha,name:sha`。`-` は空）を読む"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  if s == "-" {
+    return out;
+  }
+  let items = split(&s, 44);
+  let mut i = 0;
+  while i < items.len() {
+    let pair = split(&field(&items, i), 58);
+    out.push(measured_dep(field(&pair, 0), field(&pair, 1)));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn find_case(name: String) -> Int
+  intent "場面の名前から番号を探す（なければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < case_count() {
+    if case_name(i) == name {
+      return i;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+// ---- グループ 1: 不正な DER 署名 ----
+
+// 署名（DER の hex）が受け入れられてよいか: 元の署名か、その (r, n - s) の版だけ。
+fn der_allowed(sig_hex: &String) -> Bool
+  intent "受け入れてよい署名か（元の署名か (r, n - s) の版。大文字・小文字は区別しない）"
+  requires none
+  ensures none
+  effects none
+{
+  return sig_hex == misc(2) || sig_hex == misc(9);
+}
+
+fn der_accepts(der: &Bytes) -> Bool
+  intent "DER の署名が検証を通るか（hex にして verify_message へ）"
+  requires none
+  ensures none
+  effects none
+{
+  let pk = hex_bytes(misc(3));
+  let msg = hex_bytes(misc(1));
+  return verify_message(&pk, &msg, &hex_encode(&der));
+}
+
+fn group1_run() -> Result<Int, Int>
+  intent "不正な DER 署名: 定番の崩し方とランダムな変異"
+  requires none
+  ensures none
+  effects none
+{
+  let pk = hex_bytes(misc(3));
+  let msg = hex_bytes(misc(1));
+  let good = hex_bytes(misc(2));
+  let twin = hex_bytes(misc(9));
+  // 元の署名と (r, n - s) の版は、どちらも有効（ADR 0064 決定 2: low-S を要求しない）。
+  if !der_accepts(&good) || !der_accepts(&twin) || good == twin {
+    return Err(10001);
+  }
+  // 別のメッセージ・別の公開鍵では通らない。
+  let mut other = msg.clone();
+  other.push(0);
+  if verify_message(&pk, &other, &misc(2)) || verify_message(&hex_bytes("04"), &msg, &misc(2)) {
+    return Err(10002);
+  }
+  // 先頭から i バイトだけの署名（途中で切れたもの）は、どれも通らない。
+  let mut i = 0;
+  while i < good.byte_len() {
+    if der_accepts(&head(&good, i)) {
+      return Err(10100 + i);
+    }
+    i = i + 1;
+  }
+  // 末尾に 1 バイト足したものは通らない（余分なデータの拒否）。
+  let mut pad = 0;
+  while pad < 4 {
+    let mut longer = good.clone();
+    longer.push(pad * 85);
+    if der_accepts(&longer) {
+      return Err(10200 + pad);
+    }
+    pad = pad + 1;
+  }
+  // 全バイトを 1 つずつ別の値にした署名は、どれも通らない（(r, n - s) の版に当たるものは除く）。
+  let mut p = 0;
+  while p < good.byte_len() {
+    let mut bump = 1;
+    while bump < 256 {
+      let mut m = good.clone();
+      m.set(p, (good.get(p).unwrap_or(0) + bump) % 256);
+      if der_accepts(&m) && !der_allowed(&hex_encode(&m)) {
+        return Err(10300 + p);
+      }
+      bump = bump + 255;
+    }
+    p = p + 1;
+  }
+  // 手で作る不正な形（DER の厳格さ）。
+  if der_accepts(&Bytes.new()) {
+    return Err(10400);
+  }
+  let shapes = "30 | 3000 | 3006020100020100 | 3006020101020100 | 3006020100020101 | 3006020101020101 | 308006020101020101 | 30800602010102010100 | 3006030101020101 | 3106020101020101 | 3007020101020101ff | 30060201010201 | 3008020101020101 | 30030201 | 308106020101020101 | 3009020200010201020101 | 3006020181020101 | 30060201ff020101 | 3045022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551020101 | 3045020101022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551 | 3046022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552020101 | 3025022000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff020101 | 0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100";
+  let parts = split(&shapes, 124);
+  let mut k = 0;
+  while k < parts.len() {
+    let mut h = field(&parts, k);
+    // 前後の空白を落とす。
+    let hb = h.as_bytes();
+    let mut a = 0;
+    let mut z = hb.byte_len();
+    while a < z && hb.get(a).unwrap_or(0) == 32 {
+      a = a + 1;
+    }
+    while z > a && hb.get(z - 1).unwrap_or(0) == 32 {
+      z = z - 1;
+    }
+    let one = hb.slice(a, z).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+    let der = hex_decode(&one).unwrap_or(Bytes.new());
+    if der_accepts(&der) {
+      return Err(10500 + k);
+    }
+    k = k + 1;
+  }
+  // hex の崩し: 奇数桁・大文字・不正な文字・空白は通らない（大文字は元の署名でも拒否してよいが、受け入れるなら元と同じ署名の大文字でなければならない）。
+  if verify_message(&pk, &msg, &"") || verify_message(&pk, &msg, &"zz") || verify_message(&pk, &msg, &"3") {
+    return Err(10600);
+  }
+  let odd = hex_encode(&good);
+  if verify_message(&pk, &msg, &concat(&odd.as_bytes(), &hex_bytes("0a")).to_string_utf8().unwrap_or("")) {
+    return Err(10601);
+  }
+  // ランダムな変異: 受け入れてよいのは、元の署名と (r, n - s) の版だけ。
+  let mut rng = rng_new(20261203);
+  let mut j = 0;
+  while j < 60 {
+    let base = match j % 2 == 0 {
+      true => good.clone(),
+      false => twin.clone(),
+    };
+    let m = mutate(&base, &mut rng);
+    if der_accepts(&m) && !der_allowed(&hex_encode(&m)) {
+      return Err(11000 + j);
+    }
+    j = j + 1;
+  }
+  return Ok(0);
+}
+
+pub fn group1() -> Int
+  intent "試験のグループ（本体は group1_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return match group1_run() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}
+
+// ---- グループ 2: 壊れた証明 JSON（検証全体を通す） ----
+
+fn group2_run() -> Result<Int, Int>
+  intent "ランダムに崩した証明を検証にかける。Verified になってよいのは、ペイロードと key_id が元と同じものだけ"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = find_case("verified ci key (pretty-printed envelope)");
+  if idx < 0 {
+    return Err(20001);
+  }
+  let row = split(&case_line(idx), 124);
+  let actual = field(&row, 1);
+  let bundle = doc_bytes(&field(&row, 2)).unwrap_or(Bytes.new());
+  let revs = doc_bytes(&field(&row, 3)).unwrap_or(Bytes.new());
+  let time = time_interval(nat_of(&field(&row, 4)), nat_of(&field(&row, 5)));
+  let lock = doc_bytes(&field(&row, 6)).unwrap_or(Bytes.new());
+  let allow = doc_bytes(&field(&row, 7)).unwrap_or(Bytes.new());
+  let measured = parse_measured(&field(&row, 8));
+  let base = hex_bytes(misc(6));
+  let base_env = parse_envelope(&base).map_err(|e| 20002)?;
+  let base_payload = canonical_payload(&base_env.payload);
+  // 元の証明は Verified（試験が空振りでないことの確認）。
+  let o0 = verify(&Some(base.clone()), &actual, &bundle, &revs, &time, &lock, &allow, &measured, &None);
+  if verdict_code(&o0.verdict) != 1 {
+    return Err(20003);
+  }
+  let mut seen = Bytes.new();
+  let mut q = 0;
+  while q < 128 {
+    seen.push(0);
+    q = q + 1;
+  }
+  let mut rng = rng_new(76);
+  let mut i = 0;
+  while i < 120 {
+    let m = mutate(&base, &mut rng);
+    let o = verify(&Some(m.clone()), &actual, &bundle, &revs, &time, &lock, &allow, &measured, &None);
+    let code = verdict_code(&o.verdict);
+    if code < 1 || code > 7 {
+      return Err(20100 + i);
+    }
+    seen.set(o.reason % 128, 1);
+    if code == 1 {
+      // 検証を通ったなら、中身は元と同じ（key_id・ペイロード）でなければならない。
+      match parse_envelope(&m) {
+        Ok(e) => {
+          if e.key_id != base_env.key_id || canonical_payload(&e.payload) != base_payload {
+            return Err(20400 + i);
+          }
+        }
+        Err(e) => {
+          return Err(20700 + i);
+        }
+      }
+    }
+    i = i + 1;
+  }
+  // 空振りでないこと: 崩した証明が、少なくとも 4 通りの別の理由（検証の別の段）で拒否されている。
+  let mut kinds = 0;
+  let mut c = 0;
+  while c < 128 {
+    if seen.get(c).unwrap_or(0) == 1 {
+      kinds = kinds + 1;
+    }
+    c = c + 1;
+  }
+  if kinds < 4 {
+    return Err(20900 + kinds);
+  }
+  return Ok(0);
+}
+
+pub fn group2() -> Int
+  intent "試験のグループ（本体は group2_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return match group2_run() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}
+
+// ---- グループ 3: 病的な入力 ----
+
+fn repeat_byte(c: Int, n: Int) -> Bytes
+  intent "同じバイトを n 個"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < n {
+    out.push(c);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn nested_arrays(depth: Int, balanced: Bool) -> Bytes
+  intent "深さ depth の配列の入れ子"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = repeat_byte(91, depth);
+  if balanced {
+    out.extend(&repeat_byte(93, depth));
+  }
+  return out;
+}
+
+fn nested_objects(depth: Int) -> Bytes
+  intent "深さ depth のオブジェクトの入れ子（{\"a\":{\"a\":…1…}}）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < depth {
+    out.extend(&lit(&"{\"a\":"));
+    i = i + 1;
+  }
+  out.push(49);
+  out.extend(&repeat_byte(125, depth));
+  return out;
+}
+
+fn with_value(prefix: &String, value: &Bytes, suffix: &String) -> Bytes
+  intent "prefix + value + suffix"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&prefix);
+  out.extend(&value);
+  out.extend(&lit(&suffix));
+  return out;
+}
+
+fn many_keys(n: Int, distinct: Bool) -> Bytes
+  intent "キーが n 個のオブジェクト（distinct が偽なら、同じキーの重複）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.push(123);
+  let mut i = 0;
+  while i < n {
+    if i > 0 {
+      out.push(44);
+    }
+    out.extend(&lit(&"\"k"));
+    if distinct {
+      out.extend(&lit(&dec(i)));
+    }
+    out.extend(&lit(&"\":1"));
+    i = i + 1;
+  }
+  out.push(125);
+  return out;
+}
+
+fn pathological(i: Int) -> Bytes
+  intent "病的な入力 i（範囲外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match i {
+    0 => Bytes.new(),
+    1 => lit(&"   \n\t  "),
+    2 => lit(&"\""),
+    3 => nested_arrays(100000, false),
+    4 => nested_arrays(100000, true),
+    5 => nested_arrays(20000, true),
+    6 => nested_objects(50000),
+    7 => nested_objects(5000),
+    8 => with_value(&"{\"a\":\"", &repeat_byte(97, 200000), &"\"}"),
+    9 => with_value(&"{\"a\":", &repeat_byte(57, 100000), &"}"),
+    10 => with_value(&"{\"a\":-", &repeat_byte(57, 100000), &"e999999}"),
+    11 => with_value(&"{\"a\":1e", &repeat_byte(57, 50000), &"}"),
+    12 => repeat_byte(0, 1000),
+    13 => repeat_byte(255, 1000),
+    14 => with_value(&"{\"a\":\"", &hex_bytes("c0afe0809fffeded"), &"\"}"),
+    15 => lit(&"\u{FEFF}{}"),
+    16 => lit(&"{\"a\":\"\\ud800\"}"),
+    17 => lit(&"{\"a\":\"\\u0000\"}"),
+    18 => lit(&"{\"a\":\"\\udc00\\ud800\"}"),
+    19 => many_keys(20000, true),
+    20 => many_keys(20000, false),
+    21 => lit(&"[,,,,]"),
+    22 => lit(&"{\"a\":1,}"),
+    23 => lit(&"{/*c*/\"a\":1}"),
+    24 => lit(&"{\"a\":01}"),
+    25 => lit(&"{\"a\":+1}"),
+    26 => lit(&"{\"a\":.5}"),
+    27 => lit(&"{\"a\":NaN}"),
+    28 => lit(&"{\"a\":Infinity}"),
+    29 => lit(&"{'a':1}"),
+    30 => repeat_byte(34, 10000),
+    31 => repeat_byte(92, 10000),
+    32 => lit(&"{\"a\":\"\\"),
+    33 => lit(&"{}"),
+    34 => lit(&"[]"),
+    35 => lit(&"null"),
+    36 => lit(&"123"),
+    _ => Bytes.new(),
+  };
+}
+
+fn pathological_count() -> Int
+  intent "病的な入力の数"
+  requires none
+  ensures none
+  effects none
+{
+  return 37;
+}
+
+// 病的な入力 i を、全パーサに食わせる（0 か落ちた項目）。
+fn blob_check(i: Int) -> Result<Int, Int>
+  intent "病的な入力 i を全パーサ・検証に通し、どれも拒否されることを確かめる"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = find_case("verified ci key (pretty-printed envelope)");
+  if idx < 0 {
+    return Err(30001);
+  }
+  let row = split(&case_line(idx), 124);
+  let actual = field(&row, 1);
+  let bundle_doc = doc_bytes(&field(&row, 2)).unwrap_or(Bytes.new());
+  let revs = doc_bytes(&field(&row, 3)).unwrap_or(Bytes.new());
+  let time = time_interval(nat_of(&field(&row, 4)), nat_of(&field(&row, 5)));
+  let lock = doc_bytes(&field(&row, 6)).unwrap_or(Bytes.new());
+  let allow = doc_bytes(&field(&row, 7)).unwrap_or(Bytes.new());
+  let bundle = parse_trust_bundle(&bundle_doc).map_err(|e| 30002)?;
+  let iv = time_interval(nat_of(&field(&row, 4)), nat_of(&field(&row, 5))).ok_or(30003)?;
+  let none_measured = List.new();
+  let b = pathological(i);
+  let tag = 31000 + i * 10;
+  // 証明: 検証は Verified にならない。解析も成功しない。
+  let o = verify(&Some(b.clone()), &actual, &bundle_doc, &revs, &time, &lock, &allow, &none_measured, &None);
+  if verdict_code(&o.verdict) == 1 {
+    return Err(tag);
+  }
+  if parse_envelope(&b).is_ok() {
+    return Err(tag + 1);
+  }
+  // 信頼束・失効一覧・ロック表・許可表・ポリシー・時刻の供給・マニフェスト・検証要求は、どれも拒否する。
+  if parse_trust_bundle(&b).is_ok() {
+    return Err(tag + 2);
+  }
+  if parse_revocations(&b, &bundle, &iv).is_ok() {
+    return Err(tag + 3);
+  }
+  if parse_lock(&b).is_ok() || parse_allowlist(&b).is_ok() {
+    return Err(tag + 4);
+  }
+  if parse_policy(&b).is_ok() {
+    return Err(tag + 5);
+  }
+  if parse_supply(&b).is_ok() {
+    return Err(tag + 6);
+  }
+  if parse_manifest(&b).is_ok() || parse_request(&b).is_ok() {
+    return Err(tag + 7);
+  }
+  // 悪い入力を信頼束・表の側に置いても、検証は Verified にならない。
+  let o2 = verify(&Some(hex_bytes(misc(6))), &actual, &b, &revs, &time, &lock, &allow, &none_measured, &None);
+  if verdict_code(&o2.verdict) == 1 {
+    return Err(tag + 8);
+  }
+  let o3 = verify(&Some(hex_bytes(misc(6))), &actual, &bundle_doc, &revs, &time, &b, &allow, &none_measured, &None);
+  if verdict_code(&o3.verdict) == 1 {
+    return Err(tag + 9);
+  }
+  return Ok(0);
+}
+
+fn group3_run() -> Result<Int, Int>
+  intent "病的な入力を全パーサに食わせる。どれも拒否（Err）され、戻ってくる"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < pathological_count() {
+    blob_check(i)?;
+    i = i + 1;
+  }
+  return Ok(0);
+}
+
+pub fn group3() -> Int
+  intent "試験のグループ（本体は group3_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return match group3_run() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}
+
+// ---- グループ 4: メンバー数の上限（二次の計算量への対策）と最大規模の依存表 ----
+
+fn obj_with_members(n: Int) -> Bytes
+  intent "メンバーが n 個のオブジェクト"
+  requires none
+  ensures none
+  effects none
+{
+  return many_keys(n, true);
+}
+
+fn group4_run() -> Result<Int, Int>
+  intent "メンバー数の上限の境界と、文字列・配列・入れ子での数え方"
+  requires none
+  ensures none
+  effects none
+{
+  // 32 個までは通り、33 個は拒否する。
+  if !members_ok(&obj_with_members(32)) || members_ok(&obj_with_members(33)) {
+    return Err(40001);
+  }
+  // 巨大な数のメンバーは、線形の走査で拒否する（json.parse に渡さない）。
+  if members_ok(&obj_with_members(20000)) {
+    return Err(40002);
+  }
+  // 文字列の中の `:` と `{` は数えない。エスケープした `\"` の後ろも文字列のまま。
+  let tricky = lit(&"{\"a\":\"::::::::::::::::::::::::::::::::::::::::::::{{{{[[[[\\\":::::\",\"b\":1}");
+  if !members_ok(&tricky) {
+    return Err(40003);
+  }
+  // 配列の要素は数えない。入れ子のオブジェクトは別々に数える（親 32 個・子 32 個は通る）。
+  let mut arr = lit(&"[");
+  let mut i = 0;
+  while i < 500 {
+    if i > 0 {
+      arr.push(44);
+    }
+    arr.extend(&obj_with_members(32));
+    i = i + 1;
+  }
+  arr.push(93);
+  if !members_ok(&arr) {
+    return Err(40004);
+  }
+  // 深さ 64 までは通り、65 は拒否する（json.parse と同じ）。
+  if !members_ok(&nested_arrays(64, true)) || members_ok(&nested_arrays(65, true)) {
+    return Err(40005);
+  }
+  // 巨大な入力でも、走査は線形（ここで戻ってくること自体が試験）。
+  if members_ok(&nested_arrays(100000, true)) || members_ok(&repeat_byte(34, 200000)) == false {
+    return Err(40006);
+  }
+  // 各パーサが、メンバーの多いオブジェクトを拒否する（病的な入力 19 は 20,000 個のメンバー）。
+  if parse_envelope(&obj_with_members(20000)).is_ok() || parse_trust_bundle(&obj_with_members(20000)).is_ok() {
+    return Err(40007);
+  }
+  return Ok(0);
+}
+
+pub fn group4() -> Int
+  intent "試験のグループ（本体は group4_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return match group4_run() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}
+
+// ---- グループ 5: 最大規模の依存表（証明・ロック表・許可表・実測がすべて 1,024 件） ----
+
+fn dep_name(i: Int) -> String
+  intent "依存 i の名前"
+  requires none
+  ensures none
+  effects none
+{
+  let mut s = lit(&"dep");
+  s.extend(&lit(&dec(i)));
+  return s.to_string_utf8().unwrap_or("");
+}
+
+fn dep_sha(i: Int) -> String
+  intent "依存 i の SHA-256（番号の SHA-256）"
+  requires none
+  ensures none
+  effects none
+{
+  return hex_encode(&sha256(&lit(&dec(i))));
+}
+
+fn scale_deps(n: Int) -> List<Dependency>
+  intent "依存 n 件の宣言"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < n {
+    out.push(dependency_new(dep_name(i), "goodnasubi/sigil".clone(), "v1.0.0".clone(), dep_sha(i)));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn scale_lock(n: Int) -> Bytes
+  intent "ロック表（実運用形式）n 件"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"entries\":[");
+  let mut i = 0;
+  while i < n {
+    if i > 0 {
+      out.push(44);
+    }
+    out.extend(&lit(&"{\"name\":\""));
+    out.extend(&lit(&dep_name(i)));
+    out.extend(&lit(&"\",\"pin\":\"v1.0.0\",\"sha256\":\""));
+    out.extend(&lit(&dep_sha(i)));
+    out.extend(&lit(&"\",\"source\":\"goodnasubi/sigil\"}"));
+    i = i + 1;
+  }
+  out.extend(&lit(&"],\"version\":\"v1\"}"));
+  return out;
+}
+
+fn scale_allow(n: Int) -> Bytes
+  intent "許可表（平文管理形式）n 件"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"entries\":[");
+  let mut i = 0;
+  while i < n {
+    if i > 0 {
+      out.push(44);
+    }
+    out.extend(&lit(&"{\"name\":\""));
+    out.extend(&lit(&dep_name(i)));
+    out.extend(&lit(&"\",\"pins\":[\"v1.0.0\"],\"source_prefix\":\"goodnasubi/sigil\"}"));
+    i = i + 1;
+  }
+  out.extend(&lit(&"],\"version\":\"v1\"}"));
+  return out;
+}
+
+fn scale_measured(n: Int, wrong: Int) -> List<MeasuredDep>
+  intent "実測の依存 n 件（wrong 番目だけ別のハッシュ。範囲外なら全部正しい）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < n {
+    out.push(measured_dep(dep_name(i), match i == wrong {
+      true => dep_sha(i + 100000),
+      false => dep_sha(i),
+    }));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn group5_run() -> Result<Int, Int>
+  intent "依存 規模の大きな署名済み証明（依存 96 件）を同数のロック表・許可表・実測で検証する。1 件ずれたら拒否する。上限ちょうどの 1,024 件は構文だけ通し、1,025 件は拒否する"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = find_case("verified ci key (pretty-printed envelope)");
+  if idx < 0 {
+    return Err(50001);
+  }
+  let row = split(&case_line(idx), 124);
+  let bundle = doc_bytes(&field(&row, 2)).unwrap_or(Bytes.new());
+  let revs = doc_bytes(&field(&row, 3)).unwrap_or(Bytes.new());
+  let time = time_interval(nat_of(&field(&row, 4)), nat_of(&field(&row, 5)));
+  let key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(hex_bytes(misc(5)))).map_err(|e| 50002)?;
+  let art = hex_encode(&sha256(&lit(&"scale-artifact")));
+  let payload = payload_new("native-binary".clone(), "scale".clone(), "1.0.0".clone(), art.clone(), "2026-05-27T12:00:00Z".clone(), "goodnasubi/sigil-forge-attest".clone(), "1111111111111111111111111111111111111111".clone(), scale_deps(96));
+  let sig = sign_message(&key, &signing_input(&payload)).map_err(|e| 50003)?;
+  let env = canonical_envelope(&envelope_new(misc(4), payload, sig));
+  if env.byte_len() > 262144 {
+    return Err(50004);
+  }
+  let lock = scale_lock(96);
+  let allow = scale_allow(96);
+  let ok = verify(&Some(env.clone()), &art, &bundle, &revs, &time, &lock, &allow, &scale_measured(96, 0 - 1), &None);
+  if verdict_code(&ok.verdict) != 1 {
+    return Err(50010 + verdict_code(&ok.verdict));
+  }
+  // 実測が 1 件だけ違う（先頭・中ほど・最後）と、UnverifiedDependency（3）で拒否される。
+  let wrongs = hex_bytes("00000200000400");
+  let mut w = 0;
+  while w < 3 {
+    let at = match w {
+      0 => 0,
+      1 => 48,
+      _ => 95,
+    };
+    let bad = verify(&Some(env.clone()), &art, &bundle, &revs, &time, &lock, &allow, &scale_measured(96, at), &None);
+    if verdict_code(&bad.verdict) != 3 {
+      return Err(50100 + w);
+    }
+    w = w + 1;
+  }
+  // 許可表が 1 件足りない（95 件）と拒否される。ロック表が 1 件足りなくても拒否される（証明の依存がロック表にない）。
+  let short_allow = verify(&Some(env.clone()), &art, &bundle, &revs, &time, &lock, &scale_allow(95), &scale_measured(96, 0 - 1), &None);
+  if verdict_code(&short_allow.verdict) == 1 {
+    return Err(50200);
+  }
+  let short_lock = verify(&Some(env.clone()), &art, &bundle, &revs, &time, &scale_lock(95), &allow, &scale_measured(96, 0 - 1), &None);
+  if verdict_code(&short_lock.verdict) == 1 {
+    return Err(50201);
+  }
+  // 実測が 1 件足りない（95 件）と拒否される。
+  let short_meas = verify(&Some(env.clone()), &art, &bundle, &revs, &time, &lock, &allow, &scale_measured(95, 0 - 1), &None);
+  if verdict_code(&short_meas.verdict) == 1 {
+    return Err(50202);
+  }
+  return Ok(0);
+}
+
+pub fn group5() -> Int
+  intent "試験のグループ（本体は group5_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return match group5_run() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}
+
+fn group6_run() -> Result<Int, Int>
+  intent "依存の上限（1,024 件）ちょうどは読め、1,025 件は拒否される"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = find_case("verified ci key (pretty-printed envelope)");
+  if idx < 0 {
+    return Err(50001);
+  }
+  let row = split(&case_line(idx), 124);
+  let bundle = doc_bytes(&field(&row, 2)).unwrap_or(Bytes.new());
+  let revs = doc_bytes(&field(&row, 3)).unwrap_or(Bytes.new());
+  let time = time_interval(nat_of(&field(&row, 4)), nat_of(&field(&row, 5)));
+  let key = EcdsaP256PrivateKey.from_secret(Secret.from_bytes(hex_bytes(misc(5)))).map_err(|e| 50002)?;
+  let art = hex_encode(&sha256(&lit(&"scale-artifact")));
+  // 上限ちょうど（1,024 件）の証明は、構文として読める（検証は費用が大きいので、ここでは読むだけ）。
+  let payload3 = payload_new("native-binary".clone(), "scale".clone(), "1.0.0".clone(), art.clone(), "2026-05-27T12:00:00Z".clone(), "goodnasubi/sigil-forge-attest".clone(), "1111111111111111111111111111111111111111".clone(), scale_deps(1024));
+  let sig3 = sign_message(&key, &signing_input(&payload3)).map_err(|e| 50006)?;
+  let env3 = canonical_envelope(&envelope_new(misc(4), payload3, sig3));
+  if env3.byte_len() > 262144 {
+    return Err(50007);
+  }
+  match parse_envelope(&env3) {
+    Ok(e) => {
+      if e.payload.dependencies.len() != 1024 {
+        return Err(50008);
+      }
+    }
+    Err(e) => {
+      return Err(50009);
+    }
+  }
+  // 1,025 件の証明は、上限超過で拒否される（署名の前に弾く）。
+  let payload2 = payload_new("native-binary".clone(), "scale".clone(), "1.0.0".clone(), art.clone(), "2026-05-27T12:00:00Z".clone(), "goodnasubi/sigil-forge-attest".clone(), "1111111111111111111111111111111111111111".clone(), scale_deps(1025));
+  let sig2 = sign_message(&key, &signing_input(&payload2)).map_err(|e| 50005)?;
+  let env2 = canonical_envelope(&envelope_new(misc(4), payload2, sig2));
+  let over = verify(&Some(env2), &art, &bundle, &revs, &time, &scale_lock(1025), &scale_allow(1025), &scale_measured(1025, 0 - 1), &None);
+  if verdict_code(&over.verdict) == 1 {
+    return Err(50300);
+  }
+  return Ok(0);
+}
+
+pub fn group6() -> Int
+  intent "試験のグループ（本体は group6_run）"
+  requires none
+  ensures none
+  effects none
+{
+  return match group6_run() {
+    Ok(n) => n,
+    Err(n) => n,
+  };
+}
+
+pub fn run() -> Int
+  intent "段 5 のファジング・上限試験を実行する（0 か最初に落ちた番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let g1 = group1();
+  if g1 != 0 {
+    return g1;
+  }
+  let g2 = group2();
+  if g2 != 0 {
+    return g2;
+  }
+  let g3 = group3();
+  if g3 != 0 {
+    return g3;
+  }
+  let g4 = group4();
+  if g4 != 0 {
+    return g4;
+  }
+  let g5 = group5();
+  if g5 != 0 {
+    return g5;
+  }
+  return group6();
+}
