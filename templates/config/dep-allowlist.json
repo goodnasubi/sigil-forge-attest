@@ -1,0 +1,12 @@
+{
+  "version": "v1",
+  "entries": [
+    {
+      "name": "sigil-codec",
+      "source_prefix": "goodnasubi/sigil",
+      "pins": [
+        "v1.0.0"
+      ]
+    }
+  ]
+}

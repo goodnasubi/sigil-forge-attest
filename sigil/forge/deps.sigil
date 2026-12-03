@@ -1,7 +1,11 @@
 // 依存の完全性と出所の照合（ADR 0076 決定 4.1 の 1・2 層）。入出力を持たない純粋な部品。
 //
-// 依存ロック表（`dep-lock.json`）: {"version":"v1","entries":[{"name","sha256"}]}（512 KiB・1,024 件まで）。
-// 許可表（`dep-allowlist.json`）: {"version":"v1","entries":[{"name","source_prefix","pins":["…"]}]}（512 KiB・1,024 件まで。pins は 1〜64 個）。
+// 依存ロック表（`dep-lock.json`）:
+//   最小形式（段 1）: {"version":"v1","entries":[{"name","sha256"}]}（512 KiB・1,024 件まで）。
+//   実運用形式（段 3）: {"version":"v1","entries":[{"name","source","pin","sha256"}]}（512 KiB・1,024 件まで）。
+// 許可表（`dep-allowlist.json`）:
+//   平文管理形式: {"version":"v1","entries":[{"name","source_prefix","pins":["…"]}]}（512 KiB・1,024 件まで。pins は 1〜64 個）。
+//   署名付き形式（段 3）: policy-sign 鍵で署名された v1 エンベロープ（payload は {"entries":[…]}。文脈接頭辞つき ECDSA P-256）。
 //   許可: 依存名が一致し、取得元が `source_prefix` と一致するか `source_prefix/` で始まり、ピン留め（コミット SHA またはリリース版）が pins のどれかと一致すること。
 // 照合: 証明に載った依存 1 件ごとに、(1) 許可表、(2) ロック表のハッシュ（証明の sha256 と完全一致）、(3) 実測のハッシュ（証明の sha256 と完全一致）を調べる。
 //   さらに、ロック表にあって証明にない依存（宣言漏れ）も拒否する。
@@ -11,17 +15,29 @@ module forge.deps
   targets server
   trust none
 
+use forge.codec.concat;
 use forge.codec.is_ident;
 use forge.codec.is_lower_hex;
+use forge.codec.json_string;
+use forge.codec.lit;
 use forge.envelope.Dependency;
 use forge.envelope.EnvelopeError;
 use forge.envelope.array_items;
 use forge.envelope.child;
+use forge.envelope.context_prefix;
+use forge.envelope.dependency_new;
 use forge.envelope.keys_exactly;
 use forge.envelope.object_fields;
 use forge.envelope.parse_json;
 use forge.envelope.str_field;
 use forge.envelope.string_at;
+use forge.keys.Revocations;
+use forge.keys.TimeInterval;
+use forge.keys.TrustBundle;
+use forge.keys.find_key;
+use forge.keys.is_revoked;
+use forge.keys.within;
+use forge.sign.verify_message;
 
 pub fn max_table_bytes() -> Int
   intent "ロック表・許可表の入力サイズの上限（512 KiB）"
@@ -134,7 +150,7 @@ fn sha_ok(s: &String) -> Bool
 }
 
 pub fn parse_lock(data: &Bytes) -> Result<LockTable, TableError>
-  intent "依存ロック表を厳格に読む（上限・スキーマ・名前の重複なし）"
+  intent "依存ロック表を厳格に読む（最小形式 name/sha256・実運用形式 name/source/pin/sha256 の両方を受理。上限・スキーマ・名前の重複なし）"
   requires none
   ensures none
   effects none
@@ -157,13 +173,22 @@ pub fn parse_lock(data: &Bytes) -> Result<LockTable, TableError>
   let mut i = 0;
   while i < items.len() {
     let ef = object_fields(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1)).ok_or(TableError.Malformed)?;
-    if !keys_exactly(&ef, &"name,sha256") {
+    let is_min = keys_exactly(&ef, &"name,sha256");
+    let is_full = keys_exactly(&ef, &"name,source,pin,sha256");
+    if !is_min && !is_full {
       return Err(TableError.Malformed);
     }
     let name = str_field(&v, &ef, &"name").ok_or(TableError.Malformed)?;
     let sha = str_field(&v, &ef, &"sha256").ok_or(TableError.Malformed)?;
     if !is_ident(&name, 256) || !sha_ok(&sha) {
       return Err(TableError.Malformed);
+    }
+    if is_full {
+      let source = str_field(&v, &ef, &"source").ok_or(TableError.Malformed)?;
+      let pin = str_field(&v, &ef, &"pin").ok_or(TableError.Malformed)?;
+      if !is_ident(&source, 256) || !is_ident(&pin, 128) {
+        return Err(TableError.Malformed);
+      }
     }
     let mut j = 0;
     while j < out.len() {
@@ -181,6 +206,60 @@ pub fn parse_lock(data: &Bytes) -> Result<LockTable, TableError>
     i = i + 1;
   }
   return Ok(LockTable { entries: out });
+}
+
+pub fn parse_operational_lock(data: &Bytes) -> Result<(LockTable, List<Dependency>), TableError>
+  intent "実運用形式の依存ロック表（全項目に name/source/pin/sha256 を必須とする）を厳格に読み、LockTable と依存一覧を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_table_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TableError.Malformed)?;
+  if !keys_exactly(&f, &"version,entries") {
+    return Err(TableError.Malformed);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(TableError.Malformed)?;
+  if version != "v1" {
+    return Err(TableError.Malformed);
+  }
+  let idx = child(&f, &"entries").ok_or(TableError.Malformed)?;
+  let items = array_items(&v, idx).ok_or(TableError.Malformed)?;
+  if items.len() > max_table_entries() {
+    return Err(TableError.TooLarge);
+  }
+  let mut locks: List<LockEntry> = List.new();
+  let mut deps = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let ef = object_fields(&v, items.get(i).map(|x| x + 0).unwrap_or(0 - 1)).ok_or(TableError.Malformed)?;
+    if !keys_exactly(&ef, &"name,source,pin,sha256") {
+      return Err(TableError.Malformed);
+    }
+    let name = str_field(&v, &ef, &"name").ok_or(TableError.Malformed)?;
+    let source = str_field(&v, &ef, &"source").ok_or(TableError.Malformed)?;
+    let pin = str_field(&v, &ef, &"pin").ok_or(TableError.Malformed)?;
+    let sha = str_field(&v, &ef, &"sha256").ok_or(TableError.Malformed)?;
+    if !is_ident(&name, 256) || !is_ident(&source, 256) || !is_ident(&pin, 128) || !sha_ok(&sha) {
+      return Err(TableError.Malformed);
+    }
+    let mut j = 0;
+    while j < locks.len() {
+      match locks.get(j) {
+        Some(prev) => {
+          if prev.name == name {
+            return Err(TableError.Malformed);
+          }
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    locks.push(LockEntry { name: name.clone(), sha256: sha.clone() });
+    deps.push(dependency_new(name, source, pin, sha));
+    i = i + 1;
+  }
+  return Ok((LockTable { entries: locks }, deps));
 }
 
 fn pins_of(v: &JsonValue, idx: Int) -> Result<List<String>, TableError>
@@ -206,22 +285,12 @@ fn pins_of(v: &JsonValue, idx: Int) -> Result<List<String>, TableError>
   return Ok(out);
 }
 
-pub fn parse_allowlist(data: &Bytes) -> Result<Allowlist, TableError>
-  intent "許可表を厳格に読む（上限・スキーマ・名前の重複なし）"
+fn parse_allow_entries(v: &JsonValue, idx: Int) -> Result<Allowlist, TableError>
+  intent "許可表の entries 配列を厳格に読む（上限・スキーマ・名前の重複なし）"
   requires none
   ensures none
   effects none
 {
-  let v = parse_json(&data, max_table_bytes()).map_err(|e| map_env(e))?;
-  let f = object_fields(&v, v.root()).ok_or(TableError.Malformed)?;
-  if !keys_exactly(&f, &"version,entries") {
-    return Err(TableError.Malformed);
-  }
-  let version = str_field(&v, &f, &"version").ok_or(TableError.Malformed)?;
-  if version != "v1" {
-    return Err(TableError.Malformed);
-  }
-  let idx = child(&f, &"entries").ok_or(TableError.Malformed)?;
   let items = array_items(&v, idx).ok_or(TableError.Malformed)?;
   if items.len() > max_table_entries() {
     return Err(TableError.TooLarge);
@@ -256,6 +325,126 @@ pub fn parse_allowlist(data: &Bytes) -> Result<Allowlist, TableError>
     i = i + 1;
   }
   return Ok(Allowlist { entries: out });
+}
+
+pub fn parse_allowlist(data: &Bytes) -> Result<Allowlist, TableError>
+  intent "平文管理形式の許可表を厳格に読む（上限・スキーマ・名前の重複なし）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_table_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TableError.Malformed)?;
+  if !keys_exactly(&f, &"version,entries") {
+    return Err(TableError.Malformed);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(TableError.Malformed)?;
+  if version != "v1" {
+    return Err(TableError.Malformed);
+  }
+  let idx = child(&f, &"entries").ok_or(TableError.Malformed)?;
+  return parse_allow_entries(&v, idx);
+}
+
+// 署名付き許可表の正規化済みペイロード: {"entries":[{"name":..,"pins":[..],"source_prefix":..}]}（キー順・空白なし）。
+pub fn canonical_allowlist_payload(a: &Allowlist) -> Bytes
+  intent "署名付き許可表のペイロードの決定的な JSON バイト列を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = lit(&"{\"entries\":[");
+  let mut i = 0;
+  while i < a.entries.len() {
+    if i > 0 {
+      out.push(44);
+    }
+    match a.entries.get(i) {
+      Some(e) => {
+        out.extend(&lit(&"{\"name\":"));
+        out.extend(&json_string(&e.name));
+        out.extend(&lit(&",\"pins\":["));
+        let mut k = 0;
+        while k < e.pins.len() {
+          if k > 0 {
+            out.push(44);
+          }
+          match e.pins.get(k) {
+            Some(p) => {
+              out.extend(&json_string(&p));
+            }
+            None => {}
+          }
+          k = k + 1;
+        }
+        out.extend(&lit(&"],\"source_prefix\":"));
+        out.extend(&json_string(&e.source_prefix));
+        out.push(125);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.extend(&lit(&"]}"));
+  return out;
+}
+
+// 署名付き許可表を厳格に読み、policy-sign 鍵の署名・未失効・有効期間を検証する（ADR 0076 決定 4.1）。
+pub fn parse_signed_allowlist(data: &Bytes, bundle: &TrustBundle, revs: &Revocations, iv: &TimeInterval) -> Result<Allowlist, TableError>
+  intent "署名付き許可表を厳格に読み、policy-sign の未失効・有効期間内の鍵の署名を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_table_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TableError.Malformed)?;
+  if !keys_exactly(&f, &"version,alg,key_id,payload,signature") {
+    return Err(TableError.Malformed);
+  }
+  let version = str_field(&v, &f, &"version").ok_or(TableError.Malformed)?;
+  let alg = str_field(&v, &f, &"alg").ok_or(TableError.Malformed)?;
+  let key_id = str_field(&v, &f, &"key_id").ok_or(TableError.Malformed)?;
+  let sig = str_field(&v, &f, &"signature").ok_or(TableError.Malformed)?;
+  let p_idx = child(&f, &"payload").ok_or(TableError.Malformed)?;
+  if version != "v1" || alg != "ecdsa-p256-sha256" || key_id.byte_len() != 32 || !is_lower_hex(&key_id) || sig.byte_len() > 144 {
+    return Err(TableError.Malformed);
+  }
+  let pf = object_fields(&v, p_idx).ok_or(TableError.Malformed)?;
+  if !keys_exactly(&pf, &"entries") {
+    return Err(TableError.Malformed);
+  }
+  let idx = child(&pf, &"entries").ok_or(TableError.Malformed)?;
+  let allow = parse_allow_entries(&v, idx)?;
+  if is_revoked(&revs, &key_id) {
+    return Err(TableError.Malformed);
+  }
+  let signer = find_key(&bundle, &key_id).ok_or(TableError.Malformed)?;
+  if signer.scope != "policy-sign" || !within(&iv, signer.not_before, signer.not_after) {
+    return Err(TableError.Malformed);
+  }
+  let msg = concat(&lit(&context_prefix()), &canonical_allowlist_payload(&allow));
+  if !verify_message(&signer.public_key, &msg, &sig) {
+    return Err(TableError.Malformed);
+  }
+  return Ok(allow);
+}
+
+// 平文管理形式または署名付き形式の許可表を読む（どちらの形式にも合わなければ fail-closed で失敗）。
+pub fn parse_allowlist_flex(data: &Bytes, bundle: &TrustBundle, revs: &Revocations, iv: &TimeInterval) -> Result<Allowlist, TableError>
+  intent "平文管理形式または署名付き形式の許可表を厳格に読む"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_table_bytes()).map_err(|e| map_env(e))?;
+  let f = object_fields(&v, v.root()).ok_or(TableError.Malformed)?;
+  if keys_exactly(&f, &"version,entries") {
+    return parse_allowlist(&data);
+  }
+  if keys_exactly(&f, &"version,alg,key_id,payload,signature") {
+    return parse_signed_allowlist(&data, &bundle, &revs, &iv);
+  }
+  return Err(TableError.Malformed);
 }
 
 // 取得元が接頭辞に一致するか（そのもの、または `接頭辞/` で始まる。`org` は `org-evil/x` に一致しない）。

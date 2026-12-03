@@ -22,7 +22,7 @@ module forge.verify
 
 use forge.deps.MeasuredDep;
 use forge.deps.check_dependencies;
-use forge.deps.parse_allowlist;
+use forge.deps.parse_allowlist_flex;
 use forge.deps.parse_lock;
 use forge.envelope.envelope_error_code;
 use forge.envelope.parse_envelope;
@@ -134,7 +134,7 @@ fn run(envelope: &Option<Bytes>, actual_sha256: &String, trust_bundle: &Bytes, r
   let iv = time_of(&time).ok_or(fail(Verdict.PolicyError, 13, "", ""))?;
   let revs = parse_revocations(&revocations, &bundle, &iv).map_err(|e| fail(Verdict.PolicyError, 14, "", ""))?;
   let lock = parse_lock(&dep_lock).map_err(|e| fail(Verdict.PolicyError, 15, "", ""))?;
-  let allow = parse_allowlist(&dep_allowlist).map_err(|e| fail(Verdict.PolicyError, 15, "", ""))?;
+  let allow = parse_allowlist_flex(&dep_allowlist, &bundle, &revs, &iv).map_err(|e| fail(Verdict.PolicyError, 15, "", ""))?;
   // 3. 証明がない。
   let env_bytes = envelope.clone().ok_or(fail(Verdict.Unsigned, 0, "", ""))?;
   // 4. 証明の解析。

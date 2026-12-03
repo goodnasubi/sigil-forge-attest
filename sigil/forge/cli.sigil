@@ -1,13 +1,17 @@
-// forge-attest のローカル CLI（ADR 0076 決定 7 の段 2）: `sign`・`verify`・`check-deps`。
+// forge-attest の CLI（ADR 0076 決定 7 の段 2・段 3）: `sign`・`verify`・`check-deps`。
 //
 // 使い方（`sigil run --raw-argv forge/cli.sigil main <コマンド> …`、または `sigil build --raw-argv` の実行ファイル）:
 //   sign   --key 秘密鍵 --trust-bundle 信頼束 --revocations 失効一覧 --artifact 成果物 --out 証明の出力
 //          --kind 種別 --version 版 --built-at RFC3339 --source-repo 元 --source-commit コミット [--name 名前] [--dep 名前,出所,pin,sha256]…
+//          [--observe-log NDJSON出力]
 //          （時刻: --time-lower 秒 --time-upper 秒、または --clock-error 秒。--clock-error は壁時計 ± 秒。時刻の同期の保証は段 4 の範囲）
 //   verify --artifact 成果物 --trust-bundle 信頼束 --revocations 失効一覧 --lock ロック表 --allowlist 許可表
-//          [--attest 証明（なければ Unsigned）] [--policy ポリシー] [--measured 名前:sha256]… [--report 出力] （時刻は sign と同じ）
-//   check-deps --lock ロック表 --allowlist 許可表 (--attest 証明 | --dep 名前,出所,pin,sha256 …) [--measured 名前:sha256]… [--report 出力]
-//          （証明の署名は検証しない。段 1 の依存許可表・ハッシュ照合をローカルで実行するだけ。実運用の形式・CI 連携は段 3）
+//          [--attest 証明（なければ Unsigned）] [--policy ポリシー] [--measured 名前:sha256]… [--measured-file 名前 パス]…
+//          [--kind 種別] [--repo 元] [--report 出力] [--observe-log NDJSON出力] （時刻は sign と同じ）
+//   check-deps --lock ロック表 --allowlist 許可表 [--attest 証明 | --dep 名前,出所,pin,sha256 …]
+//          [--measured 名前:sha256]… [--measured-file 名前 パス]… [--policy ポリシー]
+//          [--trust-bundle 信頼束 --revocations 失効一覧] [--repo 元] [--report 出力] [--observe-log NDJSON出力]
+//          （--attest も --dep も省略時は実運用ロック表の name/source/pin/sha256 から依存一覧を読む。時刻は --policy や署名付き許可表で使う）
 //
 // 終了コード（決定 5）: 0 `Verified` または期限内 `warn` の許容警告／1 検証失敗・ポリシー遮断／2 入力不正・鍵権限違反・時刻なしなどの実行エラー。
 // 標準出力には、検証の結果の構造化レポート JSON（1 行）か、署名の結果（key_id と SHA-256）だけを出す。標準エラーには固定の文言だけを出す
@@ -17,8 +21,10 @@ module forge.cli
   targets server
   trust none
 
+use forge.args.ArgPair;
 use forge.args.Args;
 use forge.args.all;
+use forge.args.all_pairs;
 use forge.args.opt;
 use forge.args.parse_args;
 use forge.args.parse_nat;
@@ -30,7 +36,9 @@ use forge.deps.check_dependencies;
 use forge.deps.max_table_bytes;
 use forge.deps.measured_dep;
 use forge.deps.parse_allowlist;
+use forge.deps.parse_allowlist_flex;
 use forge.deps.parse_lock;
+use forge.deps.parse_operational_lock;
 use forge.envelope.Dependency;
 use forge.envelope.canonical_envelope;
 use forge.envelope.dependency_new;
@@ -47,11 +55,18 @@ use forge.keys.parse_revocations;
 use forge.keys.parse_trust_bundle;
 use forge.keys.time_interval;
 use forge.keys.within;
+use forge.observe.observe_input;
+use forge.observe.observe_ndjson;
 use forge.policy.Action;
 use forge.policy.Verdict;
 use forge.policy.action_code;
+use forge.policy.decide;
+use forge.policy.effective_mode;
+use forge.policy.enforce_policy;
+use forge.policy.level_name;
 use forge.policy.max_policy_bytes;
 use forge.policy.mode_name;
+use forge.policy.parse_policy;
 use forge.policy.verdict_code;
 use forge.policy.verdict_name;
 use forge.report.report_artifact;
@@ -140,6 +155,19 @@ fn time_of_args(a: &Args) -> Result<TimeInterval, String>
   return time_interval(now - e, now + e).ok_or("time interval is invalid");
 }
 
+fn time_of_args_optional(a: &Args) -> Result<Option<TimeInterval>, String>
+  intent "任意の時刻フラグ（指定なしなら None。指定ありなら厳格に読む）"
+  requires none
+  ensures none
+  effects clock
+{
+  let has_any = opt(&a, &"time-lower").is_some() || opt(&a, &"time-upper").is_some() || opt(&a, &"clock-error").is_some();
+  if !has_any {
+    return Ok(None);
+  }
+  return time_of_args(&a).map(|iv| Some(iv));
+}
+
 fn read_input(a: &Args, flag: &String, limit: Int) -> Result<Bytes, String>
   intent "旗のパスのファイルを、上限つきで読む"
   requires none
@@ -221,6 +249,44 @@ fn parse_measured(items: &List<String>) -> Result<List<MeasuredDep>, String>
   return Ok(out);
 }
 
+fn append_measured_files(items: &List<ArgPair>, out: &mut List<MeasuredDep>) -> Result<Unit, String>
+  intent "`--measured-file 名前 パス` の各ファイルの SHA-256 をチャンク計算して一覧へ足す"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut i = 0;
+  while i < items.len() {
+    match items.get(i) {
+      Some(item) => {
+        if item.first.byte_len() == 0 || item.second.byte_len() == 0 {
+          return Err("--measured-file requires non-empty name and path");
+        }
+        let (sha, size) = sha256_file(&item.second).map_err(|c| io_message(&"--measured-file", c))?;
+        out.push(measured_dep(item.first.clone(), sha));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(unit_value());
+}
+
+fn emit_observe(path: &Option<String>, ndjson: &Bytes) -> Result<Unit, String>
+  intent "--observe-log が指定されていれば、NDJSON 観測ログを排他的に書き出す"
+  requires none
+  ensures none
+  effects fs
+{
+  match path {
+    None => {}
+    Some(p) => {
+      write_new(&p, &ndjson).map_err(|c| io_message(&"the observe log file", c))?;
+    }
+  }
+  return Ok(unit_value());
+}
+
 fn parse_deps(items: &List<String>) -> Result<List<Dependency>, String>
   intent "`--dep 名前,出所,pin,sha256` の一覧を読む（4 欄でなければ失敗。値の形式の検査は、作ったエンベロープの厳格な読み取りが行う）"
   requires none
@@ -285,12 +351,15 @@ fn sign_inner(a: &Args) -> Result<String, String>
     return Err("the signing key is outside its validity period");
   }
   let (sha, size) = sha256_file(&artifact).map_err(|c| io_message(&"the artifact", c))?;
-  let payload = payload_new(kind, name, version, sha.clone(), built_at, repo, commit, deps);
+  let payload = payload_new(kind.clone(), name.clone(), version, sha.clone(), built_at, repo.clone(), commit, deps);
   let sig = sign_message(&private_key, &signing_input(&payload)).map_err(|e| "signing failed")?;
   let bytes = canonical_envelope(&envelope_new(kid.clone(), payload, sig));
   // 書く前に、厳格な読み取りで通ることを確かめる（欄の形式の不正は、ここで止まる。何も書かない）。
   let checked = parse_envelope(&bytes).map_err(|e| "an attestation field is invalid (check kind, version, built-at, source and dependency values)")?;
   write_new(&out_path, &bytes).map_err(|c| io_message(&"the output file", c))?;
+  let obs_path = opt(&a, &"observe-log");
+  let obs = observe_input(iv.upper_secs, "INFO", "artifact signed", "artifact_sign", "Verified", "enforce", kind, name, sha.clone(), kid.clone(), repo, "", false);
+  emit_observe(&obs_path, &observe_ndjson(&obs))?;
   return Ok(join3(&"signed key_id=", &kid, &join3(&" sha256=", &sha, &join3(&" size=", &dec(size), &""))));
 }
 
@@ -354,8 +423,34 @@ fn unit_value()
   effects none
 {}
 
+fn verify_msg(a: &Action) -> String
+  intent "verify の観測ログの固定メッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Action.Pass => "artifact verified",
+    Action.PassWarn => "artifact verification warning",
+    Action.Block => "artifact verification blocked",
+  };
+}
+
+fn dep_msg(a: &Action) -> String
+  intent "check-deps の観測ログの固定メッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Action.Pass => "dependency check passed",
+    Action.PassWarn => "dependency check warning",
+    Action.Block => "dependency check blocked",
+  };
+}
+
 fn verify_inner(a: &Args) -> Result<Int, String>
-  intent "検証して、レポートを出し、終了コード（0 または 1）を返す"
+  intent "検証して、レポートと観測ログを出し、終了コード（0 または 1）を返す"
   requires none
   ensures none
   effects clock, console, fs
@@ -369,8 +464,10 @@ fn verify_inner(a: &Args) -> Result<Int, String>
   let allow = read_input(&a, &"allowlist", max_table_bytes())?;
   let attest = read_optional(&a, &"attest", max_envelope_bytes())?;
   let policy = read_optional(&a, &"policy", max_policy_bytes())?;
-  let measured = parse_measured(&all(&a, &"measured"))?;
+  let mut measured = parse_measured(&all(&a, &"measured"))?;
+  append_measured_files(&all_pairs(&a, &"measured-file"), &mut measured)?;
   let report_path = opt(&a, &"report");
+  let obs_path = opt(&a, &"observe-log");
   let o = verify(&attest, &sha, &bundle, &revs, &Some(iv.clone()), &lock, &allow, &measured, &policy);
   let mut failures = List.new();
   match o.verdict {
@@ -379,8 +476,29 @@ fn verify_inner(a: &Args) -> Result<Int, String>
     }
     _ => {}
   }
-  let art = report_artifact(basename(&artifact), sha.clone(), size);
+  let art_name = basename(&artifact);
+  let art = report_artifact(art_name.clone(), sha.clone(), size);
   let r = report_input("verify", Some(art), failures, o.key_id.clone(), mode_name(&o.mode), o.reason, verdict_code(&o.verdict), verdict_name(&o.verdict), action_name(&o.action), Some((iv.lower_secs, iv.upper_secs)), o.warn_expired);
+  let mut kind = opt(&a, &"kind").unwrap_or("");
+  let mut repo = opt(&a, &"repo").unwrap_or("");
+  match attest {
+    Some(b) => {
+      match parse_envelope(&b) {
+        Ok(env) => {
+          if kind.byte_len() == 0 {
+            kind = env.payload.artifact_kind;
+          }
+          if repo.byte_len() == 0 {
+            repo = env.payload.source_repo;
+          }
+        }
+        Err(e) => {}
+      }
+    }
+    None => {}
+  }
+  let obs = observe_input(iv.upper_secs, level_name(&o.action), verify_msg(&o.action), "artifact_verify", verdict_name(&o.verdict), mode_name(&o.mode), kind, art_name, sha, o.key_id, repo, o.dep_name, o.warn_expired);
+  emit_observe(&obs_path, &observe_ndjson(&obs))?;
   emit(&report_json(&r), &report_path)?;
   return Ok(match action_code(&o.action) == 2 {
     true => 1,
@@ -432,60 +550,195 @@ fn attest_deps(path: &String) -> Result<List<Dependency>, String>
 }
 
 fn check_deps_inner(a: &Args) -> Result<Int, String>
-  intent "依存の許可表・ロック表・実測のハッシュを照合して、レポートを出し、終了コード（0 または 1）を返す"
+  intent "依存の許可表・ロック表・実測のハッシュを照合して、ポリシー判定・レポート・観測ログを出し、終了コード（0 または 1）を返す"
   requires none
   ensures none
-  effects console, fs
+  effects clock, console, fs
 {
   let lock_bytes = read_input(&a, &"lock", max_table_bytes())?;
   let allow_bytes = read_input(&a, &"allowlist", max_table_bytes())?;
-  let measured = parse_measured(&all(&a, &"measured"))?;
+  let policy_bytes = read_optional(&a, &"policy", max_policy_bytes())?;
+  let bundle_bytes = read_optional(&a, &"trust-bundle", max_bundle_bytes())?;
+  let revs_bytes = read_optional(&a, &"revocations", max_bundle_bytes())?;
+  let opt_iv = time_of_args_optional(&a)?;
+  let mut measured = parse_measured(&all(&a, &"measured"))?;
+  append_measured_files(&all_pairs(&a, &"measured-file"), &mut measured)?;
   let report_path = opt(&a, &"report");
+  let obs_path = opt(&a, &"observe-log");
+  let repo = opt(&a, &"repo").unwrap_or("");
   let dep_flags = all(&a, &"dep");
   let attest_flag = opt(&a, &"attest");
   if attest_flag.is_some() && dep_flags.len() > 0 {
     return Err("give either --attest or --dep, not both");
   }
-  if attest_flag.is_none() && dep_flags.len() == 0 {
-    return Err("give --attest or at least one --dep");
+  let use_op_lock = attest_flag.is_none() && dep_flags.len() == 0;
+  let mut explicit_deps = List.new();
+  if !use_op_lock {
+    explicit_deps = deps_of(&attest_flag, &dep_flags)?;
   }
-  let deps = deps_of(&attest_flag, &dep_flags)?;
+  // 実運用ロック表モードで最小形式のロック表が渡された場合は、段 2 と同じく引数エラー（exit 2）とする。
+  if use_op_lock {
+    match parse_operational_lock(&lock_bytes) {
+      Ok(p) => {}
+      Err(e) => {
+        match parse_lock(&lock_bytes) {
+          Ok(l) => {
+            return Err("give --attest or at least one --dep");
+          }
+          Err(e2) => {}
+        }
+      }
+    }
+  }
   let mut failures = List.new();
   let mut verdict = Verdict.Verified;
   let mut reason = 0;
-  match parse_lock(&lock_bytes) {
-    Err(e) => {
-      verdict = Verdict.PolicyError;
-      reason = 15;
+  let mut dep_name = "";
+  let mut pol = enforce_policy();
+  let mut pol_ok = true;
+  match policy_bytes {
+    Some(pb) => {
+      match parse_policy(&pb) {
+        Ok(p) => {
+          pol = p;
+        }
+        Err(e) => {
+          pol_ok = false;
+          verdict = Verdict.PolicyError;
+          reason = 11;
+        }
+      }
     }
-    Ok(lock) => {
+    None => {}
+  }
+  if pol_ok {
+    // 許可表の読み取り（信頼束・失効一覧があれば署名付き許可表も検証する）。
+    let has_trust = bundle_bytes.is_some() || revs_bytes.is_some();
+    let mut allow_opt = None;
+    if has_trust {
+      match bundle_bytes {
+        None => {
+          verdict = Verdict.PolicyError;
+          reason = 12;
+        }
+        Some(bb) => {
+          match parse_trust_bundle(&bb) {
+            Err(e) => {
+              verdict = Verdict.PolicyError;
+              reason = 12;
+            }
+            Ok(bundle) => {
+              match opt_iv.clone() {
+                None => {
+                  verdict = Verdict.PolicyError;
+                  reason = 13;
+                }
+                Some(iv) => {
+                  match revs_bytes {
+                    None => {
+                      verdict = Verdict.PolicyError;
+                      reason = 14;
+                    }
+                    Some(rb) => {
+                      match parse_revocations(&rb, &bundle, &iv) {
+                        Err(e) => {
+                          verdict = Verdict.PolicyError;
+                          reason = 14;
+                        }
+                        Ok(revs) => {
+                          match parse_allowlist_flex(&allow_bytes, &bundle, &revs, &iv) {
+                            Err(e) => {
+                              verdict = Verdict.PolicyError;
+                              reason = 15;
+                            }
+                            Ok(al) => {
+                              allow_opt = Some(al);
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
       match parse_allowlist(&allow_bytes) {
         Err(e) => {
           verdict = Verdict.PolicyError;
           reason = 15;
         }
-        Ok(allow) => {
-          match check_dependencies(&deps, &lock, &allow, &measured) {
-            Some(f) => {
-              verdict = Verdict.UnverifiedDependency;
-              reason = 50 + f.code;
-              failures.push(report_dependency(f.name.clone(), f.code));
+        Ok(al) => {
+          allow_opt = Some(al);
+        }
+      }
+    }
+    match allow_opt {
+      None => {}
+      Some(allow) => {
+        if use_op_lock {
+          match parse_operational_lock(&lock_bytes) {
+            Err(e) => {
+              verdict = Verdict.PolicyError;
+              reason = 15;
             }
-            None => {}
+            Ok(pair) => {
+              let (lock, deps) = pair;
+              match check_dependencies(&deps, &lock, &allow, &measured) {
+                Some(f) => {
+                  verdict = Verdict.UnverifiedDependency;
+                  reason = 50 + f.code;
+                  dep_name = f.name.clone();
+                  failures.push(report_dependency(f.name.clone(), f.code));
+                }
+                None => {}
+              }
+            }
+          }
+        } else {
+          match parse_lock(&lock_bytes) {
+            Err(e) => {
+              verdict = Verdict.PolicyError;
+              reason = 15;
+            }
+            Ok(lock) => {
+              match check_dependencies(&explicit_deps, &lock, &allow, &measured) {
+                Some(f) => {
+                  verdict = Verdict.UnverifiedDependency;
+                  reason = 50 + f.code;
+                  dep_name = f.name.clone();
+                  failures.push(report_dependency(f.name.clone(), f.code));
+                }
+                None => {}
+              }
+            }
           }
         }
       }
     }
   }
-  let action = match verdict {
-    Verdict.Verified => "pass",
-    _ => "block",
+  let (mode, warn_expired) = effective_mode(&pol, &opt_iv);
+  let act = decide(&verdict, &mode);
+  let rep_time = match opt_iv.clone() {
+    Some(iv) => Some((iv.lower_secs, iv.upper_secs)),
+    None => None,
   };
-  let r = report_input("check-deps", None, failures, "", "enforce", reason, verdict_code(&verdict), verdict_name(&verdict), action, None, false);
+  let r = report_input("check-deps", None, failures, "", mode_name(&mode), reason, verdict_code(&verdict), verdict_name(&verdict), action_name(&act), rep_time, warn_expired);
+  if obs_path.is_some() {
+    let ts_secs = match opt_iv {
+      Some(iv) => iv.upper_secs,
+      None => clock.unix_seconds().ok_or("the system clock is unavailable")?,
+    };
+    let obs = observe_input(ts_secs, level_name(&act), dep_msg(&act), "dep_check", verdict_name(&verdict), mode_name(&mode), "", "", "", "", repo, dep_name, warn_expired);
+    emit_observe(&obs_path, &observe_ndjson(&obs))?;
+  }
   emit(&report_json(&r), &report_path)?;
-  return Ok(match verdict {
-    Verdict.Verified => 0,
-    _ => 1,
+  return Ok(match action_code(&act) == 2 {
+    true => 1,
+    false => 0,
   });
 }
 
@@ -493,7 +746,7 @@ fn cmd_check_deps(a: &Args) -> Int
   intent "check-deps を実行し、終了コードを返す"
   requires none
   ensures none
-  effects console, fs
+  effects clock, console, fs
 {
   let r = check_deps_inner(&a);
   match r {
@@ -517,9 +770,9 @@ pub fn run(argv: &List<String>) -> Int
 {
   let time = "time-lower,time-upper,clock-error";
   let parsed = match argv.get(0).map(|v| v.clone()).unwrap_or("") {
-    "sign" => parse_args(&argv, &join3(&"key,trust-bundle,revocations,artifact,out,kind,version,built-at,source-repo,source-commit,name,", &time, &""), &"dep"),
-    "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,report,", &time, &""), &"measured"),
-    "check-deps" => parse_args(&argv, &"lock,allowlist,attest,report", &"dep,measured"),
+    "sign" => parse_args(&argv, &join3(&"key,trust-bundle,revocations,artifact,out,kind,version,built-at,source-repo,source-commit,name,observe-log,", &time, &""), &"dep", &""),
+    "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,kind,repo,report,observe-log,", &time, &""), &"measured", &"measured-file"),
+    "check-deps" => parse_args(&argv, &join3(&"lock,allowlist,attest,policy,trust-bundle,revocations,repo,report,observe-log,", &time, &""), &"dep,measured", &"measured-file"),
     _ => Err(1),
   };
   match parsed {
