@@ -1,0 +1,263 @@
+// ローカル検証サービスが使う、最小の HTTP/1.1 の読み書き（ADR 0076 決定 1・段 4）。入出力を持たない純粋な部品。
+// 1 接続 1 要求（`Connection: close`）。要求の見出しは 8 KiB・本文は 4 KiB まで。`Transfer-Encoding`・`Expect`・`Content-Length` の重複・
+// 見出しの CR/LF 以外の制御文字・HTTP/1.1 以外の版を拒否する（要求の密輸や曖昧な解釈の余地を作らない）。
+// `Host` は、ループバックの名前（127.0.0.1・localhost）と待ち受けのポートに一致するものだけを受ける（DNS リバインディングの対策）。
+
+module forge.httpmini
+  targets server
+  trust none
+
+use forge.args.parse_nat;
+use forge.args.split_on;
+use forge.codec.dec;
+use forge.codec.lit;
+
+pub fn max_head_bytes() -> Int
+  intent "要求の見出しの上限（8 KiB）"
+  requires none
+  ensures result == 8192
+  effects none
+{
+  return 8192;
+}
+
+pub fn max_body_bytes() -> Int
+  intent "要求の本文の上限（4 KiB）"
+  requires none
+  ensures result == 4096
+  effects none
+{
+  return 4096;
+}
+
+pub struct Head {
+  method: String,
+  target: String,
+  content_length: Int,
+  host: String,
+}
+
+// 見出しの終わり（空行 CR LF CR LF の直後）の位置。まだなければ -1。
+pub fn head_end(data: &Bytes) -> Int
+  intent "見出しの終わり（CRLF CRLF の直後）の位置（なければ -1）"
+  requires none
+  ensures none
+  effects none
+{
+  let n = data.byte_len();
+  let mut i = 0;
+  while i + 3 < n {
+    if data.get(i).unwrap_or(0) == 13 && data.get(i + 1).unwrap_or(0) == 10 && data.get(i + 2).unwrap_or(0) == 13 && data.get(i + 3).unwrap_or(0) == 10 {
+      return i + 4;
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn lower(s: &String) -> String
+  intent "ASCII の英大文字を小文字にする"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c >= 65 && c <= 90 {
+      out.push(c + 32);
+    } else {
+      out.push(c);
+    }
+    i = i + 1;
+  }
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn lines_of(head: &Bytes) -> Option<List<String>>
+  intent "見出しを CRLF で行に分ける（CR・LF の単独、制御文字、非 ASCII があれば None）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i < head.byte_len() {
+    let c = head.get(i).unwrap_or(0);
+    if c == 13 {
+      if head.get(i + 1).unwrap_or(0) != 10 {
+        return None;
+      }
+      out.push(cur.to_string_utf8().ok()?);
+      cur = Bytes.new();
+      i = i + 2;
+    } else {
+      if c == 10 || (c < 32 && c != 9) || c == 127 || c > 126 {
+        return None;
+      }
+      cur.push(c);
+      i = i + 1;
+    }
+  }
+  if cur.byte_len() != 0 {
+    return None;
+  }
+  return Some(out);
+}
+
+fn header_pair(line: &String) -> Result<(String, String), Int>
+  intent "見出しの 1 行を（小文字の名前, 前後の空白を除いた値）に分ける（最初のコロンで分ける。Host はポートのコロンを含む）"
+  requires none
+  ensures none
+  effects none
+{
+  let nb = line.as_bytes();
+  let mut colon = 0 - 1;
+  let mut k = 0;
+  while k < nb.byte_len() && colon < 0 {
+    if nb.get(k).unwrap_or(0) == 58 {
+      colon = k;
+    }
+    k = k + 1;
+  }
+  if colon < 1 {
+    return Err(1);
+  }
+  let name = lower(&nb.slice(0, colon).unwrap_or(Bytes.new()).to_string_utf8().map_err(|e| 1)?);
+  let mut p = colon + 1;
+  while p < nb.byte_len() && (nb.get(p).unwrap_or(0) == 32 || nb.get(p).unwrap_or(0) == 9) {
+    p = p + 1;
+  }
+  let mut q = nb.byte_len();
+  while q > p && (nb.get(q - 1).unwrap_or(0) == 32 || nb.get(q - 1).unwrap_or(0) == 9) {
+    q = q - 1;
+  }
+  let value = nb.slice(p, q).unwrap_or(Bytes.new()).to_string_utf8().map_err(|e| 1)?;
+  return Ok((name, value));
+}
+
+// 失敗の番号: 1 要求が不正 2 本文が上限を超える 3 対応しない形（Transfer-Encoding・Expect など）。
+pub fn parse_head(head: &Bytes) -> Result<Head, Int>
+  intent "要求の見出しを厳格に読む（要求行・Host・Content-Length。失敗は番号）"
+  requires none
+  ensures none
+  effects none
+{
+  if head.byte_len() > max_head_bytes() {
+    return Err(1);
+  }
+  let lines = lines_of(&head).ok_or(1)?;
+  if lines.len() < 2 {
+    return Err(1);
+  }
+  let first = lines.get(0).map(|v| v.clone()).unwrap_or("");
+  let parts = split_on(&first, 32);
+  if parts.len() != 3 {
+    return Err(1);
+  }
+  let method = parts.get(0).map(|v| v.clone()).unwrap_or("");
+  let target = parts.get(1).map(|v| v.clone()).unwrap_or("");
+  let version = parts.get(2).map(|v| v.clone()).unwrap_or("");
+  if version != "HTTP/1.1" || method.byte_len() == 0 || target.byte_len() == 0 || target.byte_len() > 512 {
+    return Err(1);
+  }
+  let tb = target.as_bytes();
+  if tb.get(0).unwrap_or(0) != 47 {
+    return Err(1);
+  }
+  let mut host = "";
+  let mut have_host = false;
+  let mut length = 0;
+  let mut have_length = false;
+  let mut i = 1;
+  while i < lines.len() {
+    let line = lines.get(i).map(|v| v.clone()).unwrap_or("");
+    if line.byte_len() > 0 {
+      let (name, value) = header_pair(&line)?;
+      if name == "transfer-encoding" || name == "expect" || name == "upgrade" {
+        return Err(3);
+      }
+      if name == "content-length" {
+        if have_length {
+          return Err(1);
+        }
+        have_length = true;
+        length = parse_nat(&value).ok_or(1)?;
+      }
+      if name == "host" {
+        if have_host {
+          return Err(1);
+        }
+        have_host = true;
+        host = value;
+      }
+    }
+    i = i + 1;
+  }
+  if !have_host {
+    return Err(1);
+  }
+  if length > max_body_bytes() {
+    return Err(2);
+  }
+  return Ok(Head { method: method, target: target, content_length: length, host: host });
+}
+
+// Host がループバックの名前と待ち受けのポートに一致するか。
+pub fn host_ok(h: &Head, port: Int) -> Bool
+  intent "Host 見出しが 127.0.0.1:<ポート> または localhost:<ポート> に一致するか"
+  requires none
+  ensures none
+  effects none
+{
+  let p = dec(port);
+  let mut a = "127.0.0.1:".as_bytes();
+  a.extend(&p.as_bytes());
+  let mut b = "localhost:".as_bytes();
+  b.extend(&p.as_bytes());
+  let host = lower(&h.host);
+  return host.as_bytes() == a || host.as_bytes() == b;
+}
+
+fn reason_phrase(status: Int) -> String
+  intent "状態の固定の文言"
+  requires none
+  ensures none
+  effects none
+{
+  return match status {
+    200 => "OK",
+    400 => "Bad Request",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    408 => "Request Timeout",
+    413 => "Payload Too Large",
+    431 => "Request Header Fields Too Large",
+    501 => "Not Implemented",
+    503 => "Service Unavailable",
+    _ => "Internal Server Error",
+  };
+}
+
+pub fn response(status: Int, content_type: &String, body: &Bytes) -> Bytes
+  intent "HTTP/1.1 の応答（Content-Length・Connection: close・Cache-Control: no-store・X-Content-Type-Options: nosniff）"
+  requires 200 <= status && status <= 599
+  ensures none
+  effects none
+{
+  let mut out = lit(&"HTTP/1.1 ");
+  out.extend(&lit(&dec(status)));
+  out.push(32);
+  out.extend(&lit(&reason_phrase(status)));
+  out.extend(&lit(&"\r\nContent-Type: "));
+  out.extend(&lit(&content_type));
+  out.extend(&lit(&"\r\nContent-Length: "));
+  out.extend(&lit(&dec(body.byte_len())));
+  out.extend(&lit(&"\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"));
+  out.extend(&body);
+  return out;
+}

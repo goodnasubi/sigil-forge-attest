@@ -217,3 +217,147 @@ pub fn keys_gauges(ts_secs: Int, ci_build: Int, release: Int, policy_sign: Int) 
   out.extend(&keys_gauge(ts_secs, &"policy-sign", policy_sign));
   return out;
 }
+
+// ---- 常駐サービスの累積値（Counter は単調増加。有限の組み合わせだけを数える） ----
+
+pub struct Counts {
+  keys: List<String>,
+  vals: List<Int>,
+}
+
+pub fn counts_new() -> Counts
+  intent "空の累積表"
+  requires none
+  ensures none
+  effects none
+{
+  return Counts { keys: List.new(), vals: List.new() };
+}
+
+fn counts_add(c: &mut Counts, key: &String)
+  intent "キーの累積値を 1 増やす（なければ作る）。キーの数は有限の語彙の積で、上限がある"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < c.keys.len() {
+    match c.keys.get(i) {
+      Some(k) => {
+        if k == key {
+          let mut nv = List.new();
+          let mut j = 0;
+          while j < c.vals.len() {
+            let cur = c.vals.get(j).map(|x| x + 0).unwrap_or(0);
+            nv.push(match j == i {
+              true => cur + 1,
+              false => cur,
+            });
+            j = j + 1;
+          }
+          c.vals = nv;
+          return;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  c.keys.push(key.clone());
+  c.vals.push(1);
+}
+
+fn join4(a: &String, b: &String, c: &String, d: &String) -> String
+  intent "区切り（|）でつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = a.as_bytes();
+  out.push(124);
+  out.extend(&b.as_bytes());
+  out.push(124);
+  out.extend(&c.as_bytes());
+  out.push(124);
+  out.extend(&d.as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+// 検証 1 件を累積表に記録する（verifications_total と、遮断なら policy_blocks_total）。
+pub fn record_verify(c: &mut Counts, result_name: &String, policy_mode: &String, artifact_kind: &String, blocked: Bool)
+  intent "検証 1 件を累積表に記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let kind = norm_kind(&artifact_kind);
+  let res = norm_result(&result_name);
+  counts_add(&mut c, &join4(&"v", &res, &norm_mode(&policy_mode), &kind));
+  if blocked {
+    counts_add(&mut c, &join4(&"b", &block_reason(&res), &kind, &""));
+  }
+}
+
+fn field(s: &String, n: Int) -> String
+  intent "| 区切りの n 番目の欄"
+  requires none
+  ensures none
+  effects none
+{
+  let parts = split_bar(&s);
+  return parts.get(n).map(|v| v.clone()).unwrap_or("");
+}
+
+fn split_bar(s: &String) -> List<String>
+  intent "| で分ける"
+  requires none
+  ensures none
+  effects none
+{
+  let b = s.as_bytes();
+  let mut out = List.new();
+  let mut cur = Bytes.new();
+  let mut i = 0;
+  while i < b.byte_len() {
+    let c = b.get(i).unwrap_or(0);
+    if c == 124 {
+      out.push(cur.to_string_utf8().unwrap_or(""));
+      cur = Bytes.new();
+    } else {
+      cur.push(c);
+    }
+    i = i + 1;
+  }
+  out.push(cur.to_string_utf8().unwrap_or(""));
+  return out;
+}
+
+pub fn counts_render(c: &Counts, ts_secs: Int) -> Bytes
+  intent "累積表を NDJSON のメトリクス行にする（キーの記録順）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < c.keys.len() {
+    let key = c.keys.get(i).map(|v| v.clone()).unwrap_or("");
+    let v = c.vals.get(i).map(|x| x + 0).unwrap_or(0);
+    if field(&key, 0) == "v" {
+      let mut l = Bytes.new();
+      label(&mut l, true, &"artifact_kind", &field(&key, 3));
+      component_label(&mut l, false);
+      label(&mut l, false, &"policy_mode", &field(&key, 2));
+      label(&mut l, false, &"result", &field(&key, 1));
+      out.extend(&sample(ts_secs, &"forge_attest_verifications_total", &"counter", v, &l));
+    } else {
+      let mut l = Bytes.new();
+      label(&mut l, true, &"artifact_kind", &field(&key, 2));
+      component_label(&mut l, false);
+      label(&mut l, false, &"reason", &field(&key, 1));
+      out.extend(&sample(ts_secs, &"forge_attest_policy_blocks_total", &"counter", v, &l));
+    }
+    i = i + 1;
+  }
+  return out;
+}

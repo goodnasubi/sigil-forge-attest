@@ -40,6 +40,7 @@ use forge.deps.parse_allowlist_flex;
 use forge.deps.parse_lock;
 use forge.deps.parse_operational_lock;
 use forge.engine.inputs_new;
+use forge.engine.supply_status;
 use forge.engine.verify_component;
 use forge.envelope.Dependency;
 use forge.envelope.canonical_envelope;
@@ -87,6 +88,8 @@ use forge.report.report_artifact;
 use forge.report.report_dependency;
 use forge.report.report_input;
 use forge.report.report_json;
+use forge.service.config_new;
+use forge.service.serve;
 use forge.sign.key_id_of;
 use forge.sign.sign_message;
 use forge.store.load_private_key;
@@ -97,7 +100,6 @@ use forge.timesrc.fresh;
 use forge.timesrc.max_supply_bytes;
 use forge.timesrc.parse_supply;
 use forge.timesrc.supply_error_text;
-use forge.timesrc.supply_error_token;
 use forge.verify.verify;
 
 fn usage() -> String
@@ -106,7 +108,7 @@ fn usage() -> String
   ensures none
   effects none
 {
-  return "usage: forge-attest (sign | verify | check-deps | ready | gate) --flag value ... (see forge/cli.sigil)";
+  return "usage: forge-attest (sign | verify | check-deps | ready | gate | serve) --flag value ... (see forge/cli.sigil)";
 }
 
 fn io_message(what: &String, code: Int) -> String
@@ -846,19 +848,7 @@ fn time_status(a: &Args) -> Result<(Option<TimeInterval>, String), String>
       if opt(&a, &"time-lower").is_some() || opt(&a, &"time-upper").is_some() || opt(&a, &"clock-error").is_some() {
         return Err("give only one time source: --time-supply, --time-lower/--time-upper, or --clock-error");
       }
-      return match read_limited(&path, max_supply_bytes()) {
-        Err(c) => Ok((None, "missing")),
-        Ok(data) => match parse_supply(&data) {
-          Err(code) => Ok((None, supply_error_token(code))),
-          Ok(iv) => match clock.unix_seconds() {
-            None => Ok((None, "missing")),
-            Some(now) => match fresh(&iv, now) {
-              true => Ok((Some(iv), "")),
-              false => Ok((None, "stale")),
-            },
-          },
-        },
-      };
+      return Ok(supply_status(&path));
     }
     None => {}
   }
@@ -1010,13 +1000,53 @@ fn cmd_gate(a: &Args) -> Int
   }
 }
 
+// ---- serve（ローカル検証照会サービス。ループバック限定） ----
+
+fn serve_inner(a: &Args) -> Result<Int, String>
+  intent "ローカル検証照会サービスを起動する（127.0.0.1 だけ。時刻は --time-supply だけ）"
+  requires none
+  ensures none
+  effects clock, console, fs, net.server, task.spawn, task.suspend
+{
+  let supply = need(&a, &"time-supply")?;
+  let port = match opt(&a, &"port") {
+    Some(t) => parse_nat(&t).ok_or("--port is not a non-negative integer")?,
+    None => 0,
+  };
+  let max_requests = match opt(&a, &"max-requests") {
+    Some(t) => parse_nat(&t).ok_or("--max-requests is not a non-negative integer")?,
+    None => 0,
+  };
+  let cfg = config_new(need(&a, &"root")?, need(&a, &"trust-bundle")?, need(&a, &"revocations")?, need(&a, &"lock")?, need(&a, &"allowlist")?, opt(&a, &"policy"), supply, opt(&a, &"repo").unwrap_or(""), port, opt(&a, &"port-file"), max_requests);
+  serve(&cfg)?;
+  return Ok(0);
+}
+
+fn cmd_serve(a: &Args) -> Int
+  intent "serve を実行し、終了コードを返す"
+  requires none
+  ensures none
+  effects clock, console, fs, net.server, task.spawn, task.suspend
+{
+  let r = serve_inner(&a);
+  match r {
+    Ok(code) => {
+      return code;
+    }
+    Err(m) => {
+      console.err(&join3(&"forge-attest: ", &m, &""));
+      return 2;
+    }
+  }
+}
+
 // ---- 入口 ----
 
 pub fn run(argv: &List<String>) -> Int
   intent "コマンドを実行し、終了コード（0・1・2）を返す"
   requires none
   ensures result >= 0 && result <= 2
-  effects clock, console, fs
+  effects clock, console, fs, net.server, task.spawn, task.suspend
 {
   let time = "time-lower,time-upper,clock-error,time-supply";
   let parsed = match argv.get(0).map(|v| v.clone()).unwrap_or("") {
@@ -1024,6 +1054,7 @@ pub fn run(argv: &List<String>) -> Int
     "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,kind,repo,report,observe-log,metrics-log,", &time, &""), &"measured", &"measured-file"),
     "check-deps" => parse_args(&argv, &join3(&"lock,allowlist,attest,policy,trust-bundle,revocations,repo,report,observe-log,metrics-log,", &time, &""), &"dep,measured", &"measured-file"),
     "ready" => parse_args(&argv, &join3(&"trust-bundle,revocations,report,metrics-log,", &time, &""), &"", &""),
+    "serve" => parse_args(&argv, &"root,trust-bundle,revocations,lock,allowlist,policy,repo,time-supply,port,port-file,max-requests", &"", &""),
     "gate" => parse_args(&argv, &join3(&"manifest,root,trust-bundle,revocations,lock,allowlist,policy,repo,report,observe-log,metrics-log,", &time, &""), &"", &""),
     _ => Err(1),
   };
@@ -1042,13 +1073,14 @@ fn dispatch(a: &Args) -> Int
   intent "読んだ引数のコマンドを実行する"
   requires none
   ensures result >= 0 && result <= 2
-  effects clock, console, fs
+  effects clock, console, fs, net.server, task.spawn, task.suspend
 {
   return match a.command {
     "sign" => cmd_sign(&a),
     "verify" => cmd_verify(&a),
     "ready" => cmd_ready(&a),
     "gate" => cmd_gate(&a),
+    "serve" => cmd_serve(&a),
     _ => cmd_check_deps(&a),
   };
 }
@@ -1057,7 +1089,7 @@ pub fn main() -> Int
   intent "入口（--raw-argv）。引数を読んで実行し、終了コードで終わる"
   requires none
   ensures none
-  effects clock, console, env, fs, process
+  effects clock, console, env, fs, net.server, process, task.spawn, task.suspend
 {
   let code = run(&env.args());
   process.exit(code);

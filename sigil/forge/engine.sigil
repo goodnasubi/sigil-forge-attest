@@ -25,6 +25,10 @@ use forge.report.report_input;
 use forge.report.report_json;
 use forge.store.read_limited;
 use forge.store.sha256_file;
+use forge.timesrc.fresh;
+use forge.timesrc.max_supply_bytes;
+use forge.timesrc.parse_supply;
+use forge.timesrc.supply_error_token;
 use forge.verify.verify;
 
 pub struct Inputs {
@@ -48,6 +52,7 @@ pub struct Checked {
   report: Bytes,
   observe: Bytes,
   metrics: Bytes,
+  kind: String,
   name: String,
   artifact_name: String,
   sha256: String,
@@ -172,7 +177,30 @@ pub fn verify_component(root: &String, c: &Component, sh: &Inputs, iv: &TimeInte
     None => {}
   }
   let blocked = action_code(&o.action) == 2;
+  let kind_text = kind.clone();
   let met = verify_metrics(iv.upper_secs, &verdict_name(&o.verdict), &mode, &kind, blocked);
   let obs = observe_input(iv.upper_secs, level_name(&o.action), verify_msg(&o.action), "artifact_verify", verdict_name(&o.verdict), mode.clone(), kind, art_name.clone(), sha.clone(), o.key_id.clone(), repo_text, o.dep_name.clone(), o.warn_expired);
-  return Ok(Checked { report: report_json(&r), observe: observe_ndjson(&obs), metrics: met, name: c.name.clone(), artifact_name: art_name, sha256: sha, size: size, key_id: o.key_id, reason: o.reason, result_code: verdict_code(&o.verdict), result_name: verdict_name(&o.verdict), action: act, action_num: action_code(&o.action), policy_mode: mode, warn_expired: o.warn_expired });
+  return Ok(Checked { report: report_json(&r), observe: observe_ndjson(&obs), metrics: met, kind: kind_text, name: c.name.clone(), artifact_name: art_name, sha256: sha, size: size, key_id: o.key_id, reason: o.reason, result_code: verdict_code(&o.verdict), result_name: verdict_name(&o.verdict), action: act, action_num: action_code(&o.action), policy_mode: mode, warn_expired: o.warn_expired });
+}
+
+// 時刻の供給の記録から、UTC 誤差区間と理由の語を得る。使えないとき（読めない・供給できない・不正・古い）は区間なし（検証を成功させない）。
+pub fn supply_status(path: &String) -> (Option<TimeInterval>, String)
+  intent "sigil-hourglass-time の供給の記録を読んで、区間（使えるとき）か理由の語（使えないとき）を返す"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  return match read_limited(&path, max_supply_bytes()) {
+    Err(c) => (None, "missing"),
+    Ok(data) => match parse_supply(&data) {
+      Err(code) => (None, supply_error_token(code)),
+      Ok(iv) => match clock.unix_seconds() {
+        None => (None, "missing"),
+        Some(now) => match fresh(&iv, now) {
+          true => (Some(iv), ""),
+          false => (None, "stale"),
+        },
+      },
+    },
+  };
 }

@@ -152,6 +152,59 @@ fn parse_measured_list(v: &JsonValue, idx: Int) -> Result<List<MeasuredDep>, Int
   return Ok(out);
 }
 
+// 部品 1 つ（JSON のオブジェクト）を厳格に読む。マニフェストの 1 要素と、サービスの検証要求が共有する。
+fn parse_component(v: &JsonValue, n: Int) -> Result<Component, Int>
+  intent "部品 1 つの JSON を厳格に読む（失敗は番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let cf = object_fields(&v, n).ok_or(2)?;
+  let has_kind = child(&cf, &"kind").is_some();
+  let has_measured = child(&cf, &"measured").is_some();
+  let want = match has_kind {
+    true => match has_measured {
+      true => "name,artifact,attest,kind,measured",
+      false => "name,artifact,attest,kind",
+    },
+    false => match has_measured {
+      true => "name,artifact,attest,measured",
+      false => "name,artifact,attest",
+    },
+  };
+  if !keys_exactly(&cf, &want) {
+    return Err(2);
+  }
+  let name = str_field(&v, &cf, &"name").ok_or(2)?;
+  let artifact = str_field(&v, &cf, &"artifact").ok_or(2)?;
+  let attest = str_field(&v, &cf, &"attest").ok_or(2)?;
+  let kind = match has_kind {
+    true => str_field(&v, &cf, &"kind").ok_or(2)?,
+    false => "",
+  };
+  if !is_ident(&name, 256) || (has_kind && !is_ident(&kind, 128)) {
+    return Err(2);
+  }
+  if !safe_rel(&artifact) || !safe_rel(&attest) {
+    return Err(5);
+  }
+  let measured = match has_measured {
+    true => parse_measured_list(&v, child(&cf, &"measured").ok_or(2)?)?,
+    false => List.new(),
+  };
+  return Ok(Component { name: name, artifact: artifact, attest: attest, kind: kind, measured: measured });
+}
+
+pub fn parse_request(data: &Bytes) -> Result<Component, Int>
+  intent "検証要求の本文（部品 1 つの JSON）を厳格に読む（上限は 256 KiB のマニフェストと同じ読み方。失敗は番号）"
+  requires none
+  ensures none
+  effects none
+{
+  let v = parse_json(&data, max_manifest_bytes()).map_err(|e| 2)?;
+  return parse_component(&v, v.root());
+}
+
 // 失敗の番号: 1 上限超過 2 形・値の不正 3 部品がない 4 部品名の重複 5 パスが不正。
 pub fn parse_manifest(data: &Bytes) -> Result<List<Component>, Int>
   intent "配備マニフェストを厳格に読む（失敗は番号）"
@@ -181,43 +234,11 @@ pub fn parse_manifest(data: &Bytes) -> Result<List<Component>, Int>
   let mut i = 0;
   while i < items.len() {
     let n = items.get(i).map(|x| x + 0).unwrap_or(0 - 1);
-    let cf = object_fields(&v, n).ok_or(2)?;
-    let has_kind = child(&cf, &"kind").is_some();
-    let has_measured = child(&cf, &"measured").is_some();
-    let want = match has_kind {
-      true => match has_measured {
-        true => "name,artifact,attest,kind,measured",
-        false => "name,artifact,attest,kind",
-      },
-      false => match has_measured {
-        true => "name,artifact,attest,measured",
-        false => "name,artifact,attest",
-      },
-    };
-    if !keys_exactly(&cf, &want) {
-      return Err(2);
-    }
-    let name = str_field(&v, &cf, &"name").ok_or(2)?;
-    let artifact = str_field(&v, &cf, &"artifact").ok_or(2)?;
-    let attest = str_field(&v, &cf, &"attest").ok_or(2)?;
-    let kind = match has_kind {
-      true => str_field(&v, &cf, &"kind").ok_or(2)?,
-      false => "",
-    };
-    if !is_ident(&name, 256) || (has_kind && !is_ident(&kind, 128)) {
-      return Err(2);
-    }
-    if has_name(&out, &name) {
+    let c = parse_component(&v, n)?;
+    if has_name(&out, &c.name) {
       return Err(4);
     }
-    if !safe_rel(&artifact) || !safe_rel(&attest) {
-      return Err(5);
-    }
-    let measured = match has_measured {
-      true => parse_measured_list(&v, child(&cf, &"measured").ok_or(2)?)?,
-      false => List.new(),
-    };
-    out.push(Component { name: name, artifact: artifact, attest: attest, kind: kind, measured: measured });
+    out.push(c);
     i = i + 1;
   }
   return Ok(out);
