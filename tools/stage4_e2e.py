@@ -288,6 +288,7 @@ def s_gate(env):
         "dup": {"version": "v1", "components": [mani["components"][0], mani["components"][0]]},
         "abs_path": {"version": "v1", "components": [{"name": "x", "artifact": "/etc/passwd", "attest": "a.attest.json"}]},
         "dotdot": {"version": "v1", "components": [{"name": "x", "artifact": "../a", "attest": "a.attest.json"}]},
+        "mid_dotdot": {"version": "v1", "components": [{"name": "x", "artifact": "bin/../bin/a", "attest": "a.attest.json"}]},
         "backslash": {"version": "v1", "components": [{"name": "x", "artifact": "bin\\a", "attest": "a.attest.json"}]},
         "extra_key": {"version": "v1", "components": [{"name": "x", "artifact": "bin/a", "attest": "a.attest.json", "zzz": 1}]},
         "bad_name": {"version": "v1", "components": [{"name": "x y", "artifact": "bin/a", "attest": "a.attest.json"}]},
@@ -295,6 +296,8 @@ def s_gate(env):
     for name, m in bads.items():
         r = gate("bad-" + name, m)
         check(r.rc == 2 and r.out == "" and r.err.startswith("forge-attest: "), "%s は拒否: rc=%d %r %r" % (name, r.rc, r.out, r.err))
+        if name in ("abs_path", "dotdot", "mid_dotdot", "backslash"):
+            check("unsafe artifact or attest path" in r.err, "%s は検証前に、パスの不備として拒否する: %r" % (name, r.err))
     r = gate("bad-json", b"{not json")
     check(r.rc == 2, "壊れた JSON は 2")
     r = gate("huge", b" " * (262144 + 1))
