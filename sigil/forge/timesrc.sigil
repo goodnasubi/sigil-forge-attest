@@ -132,3 +132,18 @@ pub fn supply_error_text(code: Int) -> String
     _ => "time supply record is invalid",
   };
 }
+
+pub fn supply_error_token(code: Int) -> String
+  intent "時刻を使えない理由の短い語（準備の状態に載せる。番号は parse_supply の失敗）"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    1 => "unsynchronized",
+    2 => "error_too_large",
+    3 => "quality_unknown",
+    4 => "out_of_range",
+    _ => "invalid_record",
+  };
+}

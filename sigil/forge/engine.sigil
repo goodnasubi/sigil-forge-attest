@@ -1,0 +1,178 @@
+// 配備前ゲートとローカル検証サービスが共有する、1 つの成果物の検証（ADR 0076 決定 6.2・段 4）。ファイルの読み取り（`forge.store` 経由）と
+// 純粋な核の `forge.verify` を結ぶ。入力の共通部分（信頼束・失効一覧・依存の表・ポリシー）は `Inputs` に一度だけ読んで持つ。
+// 標準出力・標準エラーには何も出さない。失敗は固定の文言（鍵・ファイルの内容・パスを含まない）で返す。
+
+module forge.engine
+  targets server
+  trust none
+
+use forge.envelope.max_envelope_bytes;
+use forge.envelope.parse_envelope;
+use forge.gate.Component;
+use forge.keys.TimeInterval;
+use forge.metrics.verify_metrics;
+use forge.observe.observe_input;
+use forge.observe.observe_ndjson;
+use forge.policy.Action;
+use forge.policy.action_code;
+use forge.policy.level_name;
+use forge.policy.mode_name;
+use forge.policy.verdict_code;
+use forge.policy.verdict_name;
+use forge.report.report_artifact;
+use forge.report.report_dependency;
+use forge.report.report_input;
+use forge.report.report_json;
+use forge.store.read_limited;
+use forge.store.sha256_file;
+use forge.verify.verify;
+
+pub struct Inputs {
+  bundle: Bytes,
+  revs: Bytes,
+  lock: Bytes,
+  allow: Bytes,
+  policy: Option<Bytes>,
+}
+
+pub fn inputs_new(bundle: Bytes, revs: Bytes, lock: Bytes, allow: Bytes, policy: Option<Bytes>) -> Inputs
+  intent "検証の共通の入力（信頼束・失効一覧・ロック表・許可表・ポリシー）をまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  return Inputs { bundle: bundle, revs: revs, lock: lock, allow: allow, policy: policy };
+}
+
+pub struct Checked {
+  report: Bytes,
+  observe: Bytes,
+  metrics: Bytes,
+  name: String,
+  artifact_name: String,
+  sha256: String,
+  size: Int,
+  key_id: String,
+  reason: Int,
+  result_code: Int,
+  result_name: String,
+  action: String,
+  action_num: Int,
+  policy_mode: String,
+  warn_expired: Bool,
+}
+
+pub fn io_text(code: Int) -> String
+  intent "ファイル操作の失敗の固定の文言（番号は forge.store のもの）"
+  requires none
+  ensures none
+  effects none
+{
+  return match code {
+    1 => "cannot be opened (missing, a symlink, or not accessible)",
+    2 => "has permissions that are too open",
+    3 => "is not a regular file",
+    4 => "is too large",
+    5 => "is not valid",
+    6 => "could not be read completely",
+    _ => "could not be written (it may already exist)",
+  };
+}
+
+fn joined(root: &String, rel: &String) -> String
+  intent "ルートと相対パスをつなぐ"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = root.as_bytes();
+  if out.byte_len() > 0 && out.get(out.byte_len() - 1).unwrap_or(0) != 47 {
+    out.push(47);
+  }
+  out.extend(&rel.as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn action_text(a: &Action) -> String
+  intent "動作の名前（レポート用）"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Action.Pass => "pass",
+    Action.PassWarn => "pass_warn",
+    Action.Block => "block",
+  };
+}
+
+fn verify_msg(a: &Action) -> String
+  intent "観測ログの固定メッセージ"
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Action.Pass => "artifact verified",
+    Action.PassWarn => "artifact verification warning",
+    Action.Block => "artifact verification blocked",
+  };
+}
+
+fn base_name(path: &String) -> String
+  intent "パスの最後の成分"
+  requires none
+  ensures none
+  effects none
+{
+  return Path.new(&path).file_name().unwrap_or("");
+}
+
+// 部品 1 つを検証する（成果物と証明を `root` からの相対パスで読む）。読めない・大きすぎるときは固定の文言の失敗。
+pub fn verify_component(root: &String, c: &Component, sh: &Inputs, iv: &TimeInterval, repo: &String) -> Result<Checked, String>
+  intent "root からの相対パスの成果物と証明を読み、検証して、レポート・観測ログ・メトリクスと判定の値を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  let art_path = joined(&root, &c.artifact);
+  let att_path = joined(&root, &c.attest);
+  let (sha, size) = sha256_file(&art_path).map_err(|e| "the artifact cannot be read")?;
+  let attest = read_limited(&att_path, max_envelope_bytes()).map(|b| Some(b)).map_err(|e| "the attest file cannot be read")?;
+  let measured = c.measured.clone();
+  let o = verify(&attest, &sha, &sh.bundle, &sh.revs, &Some(iv.clone()), &sh.lock, &sh.allow, &measured, &sh.policy);
+  let mut failures = List.new();
+  match o.verdict {
+    Verdict.UnverifiedDependency => {
+      failures.push(report_dependency(o.dep_name.clone(), o.reason - 50));
+    }
+    _ => {}
+  }
+  let art_name = base_name(&art_path);
+  let art = report_artifact(art_name.clone(), sha.clone(), size);
+  let act = action_text(&o.action);
+  let mode = mode_name(&o.mode);
+  let r = report_input("verify", Some(art), failures, o.key_id.clone(), mode.clone(), o.reason, verdict_code(&o.verdict), verdict_name(&o.verdict), act.clone(), Some((iv.lower_secs, iv.upper_secs)), o.warn_expired);
+  let mut kind = c.kind.clone();
+  let mut repo_text = repo.clone();
+  match attest {
+    Some(b) => {
+      match parse_envelope(&b) {
+        Ok(env) => {
+          if kind.byte_len() == 0 {
+            kind = env.payload.artifact_kind;
+          }
+          if repo_text.byte_len() == 0 {
+            repo_text = env.payload.source_repo;
+          }
+        }
+        Err(e) => {}
+      }
+    }
+    None => {}
+  }
+  let blocked = action_code(&o.action) == 2;
+  let met = verify_metrics(iv.upper_secs, &verdict_name(&o.verdict), &mode, &kind, blocked);
+  let obs = observe_input(iv.upper_secs, level_name(&o.action), verify_msg(&o.action), "artifact_verify", verdict_name(&o.verdict), mode.clone(), kind, art_name.clone(), sha.clone(), o.key_id.clone(), repo_text, o.dep_name.clone(), o.warn_expired);
+  return Ok(Checked { report: report_json(&r), observe: observe_ndjson(&obs), metrics: met, name: c.name.clone(), artifact_name: art_name, sha256: sha, size: size, key_id: o.key_id, reason: o.reason, result_code: verdict_code(&o.verdict), result_name: verdict_name(&o.verdict), action: act, action_num: action_code(&o.action), policy_mode: mode, warn_expired: o.warn_expired });
+}

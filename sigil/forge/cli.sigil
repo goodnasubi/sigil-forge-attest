@@ -39,6 +39,8 @@ use forge.deps.parse_allowlist;
 use forge.deps.parse_allowlist_flex;
 use forge.deps.parse_lock;
 use forge.deps.parse_operational_lock;
+use forge.engine.inputs_new;
+use forge.engine.verify_component;
 use forge.envelope.Dependency;
 use forge.envelope.canonical_envelope;
 use forge.envelope.dependency_new;
@@ -47,6 +49,13 @@ use forge.envelope.max_envelope_bytes;
 use forge.envelope.parse_envelope;
 use forge.envelope.payload_new;
 use forge.envelope.signing_input;
+use forge.gate.Verdicts;
+use forge.gate.component_verdict;
+use forge.gate.decision_json;
+use forge.gate.denied_count;
+use forge.gate.manifest_error_text;
+use forge.gate.max_manifest_bytes;
+use forge.gate.parse_manifest;
 use forge.keys.TimeInterval;
 use forge.keys.find_key;
 use forge.keys.is_revoked;
@@ -56,6 +65,7 @@ use forge.keys.parse_trust_bundle;
 use forge.keys.time_interval;
 use forge.keys.within;
 use forge.metrics.dep_metrics;
+use forge.metrics.keys_gauges;
 use forge.metrics.verify_metrics;
 use forge.observe.observe_input;
 use forge.observe.observe_ndjson;
@@ -71,6 +81,8 @@ use forge.policy.mode_name;
 use forge.policy.parse_policy;
 use forge.policy.verdict_code;
 use forge.policy.verdict_name;
+use forge.ready.evaluate;
+use forge.ready.state_json;
 use forge.report.report_artifact;
 use forge.report.report_dependency;
 use forge.report.report_input;
@@ -85,6 +97,7 @@ use forge.timesrc.fresh;
 use forge.timesrc.max_supply_bytes;
 use forge.timesrc.parse_supply;
 use forge.timesrc.supply_error_text;
+use forge.timesrc.supply_error_token;
 use forge.verify.verify;
 
 fn usage() -> String
@@ -93,7 +106,7 @@ fn usage() -> String
   ensures none
   effects none
 {
-  return "usage: forge-attest (sign | verify | check-deps) --flag value ... (see forge/cli.sigil)";
+  return "usage: forge-attest (sign | verify | check-deps | ready | gate) --flag value ... (see forge/cli.sigil)";
 }
 
 fn io_message(what: &String, code: Int) -> String
@@ -820,6 +833,183 @@ fn cmd_check_deps(a: &Args) -> Int
   }
 }
 
+// ---- ready（起動と準備完了の分離） ----
+
+fn time_status(a: &Args) -> Result<(Option<TimeInterval>, String), String>
+  intent "準備完了の判定用に、時刻を得る（使えないときは、区間なしと理由の語。旗の値が不正なら失敗）"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  match opt(&a, &"time-supply") {
+    Some(path) => {
+      if opt(&a, &"time-lower").is_some() || opt(&a, &"time-upper").is_some() || opt(&a, &"clock-error").is_some() {
+        return Err("give only one time source: --time-supply, --time-lower/--time-upper, or --clock-error");
+      }
+      return match read_limited(&path, max_supply_bytes()) {
+        Err(c) => Ok((None, "missing")),
+        Ok(data) => match parse_supply(&data) {
+          Err(code) => Ok((None, supply_error_token(code))),
+          Ok(iv) => match clock.unix_seconds() {
+            None => Ok((None, "missing")),
+            Some(now) => match fresh(&iv, now) {
+              true => Ok((Some(iv), "")),
+              false => Ok((None, "stale")),
+            },
+          },
+        },
+      };
+    }
+    None => {}
+  }
+  if !time_given(&a) {
+    return Ok((None, "missing"));
+  }
+  let iv = time_of_args(&a)?;
+  return Ok((Some(iv), ""));
+}
+
+fn time_given(a: &Args) -> Bool
+  intent "時刻の旗が 1 つでも指定されているか"
+  requires none
+  ensures none
+  effects none
+{
+  return opt(&a, &"time-lower").is_some() || opt(&a, &"time-upper").is_some() || opt(&a, &"clock-error").is_some();
+}
+
+fn try_read(a: &Args, flag: &String, limit: Int) -> Option<Bytes>
+  intent "旗のパスのファイルを読む（旗がない・読めないときは None。準備完了の判定では、欠けた入力を準備未完了として扱う）"
+  requires none
+  ensures none
+  effects fs
+{
+  return match opt(&a, &flag) {
+    None => None,
+    Some(path) => read_limited(&path, limit).ok(),
+  };
+}
+
+fn ready_inner(a: &Args) -> Result<Int, String>
+  intent "準備完了の状態（時刻・信頼束・失効一覧）を調べて JSON を出し、準備完了なら 0、未完了なら 1 を返す"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let (iv, why) = time_status(&a)?;
+  let bundle = try_read(&a, &"trust-bundle", max_bundle_bytes());
+  let revs = try_read(&a, &"revocations", max_bundle_bytes());
+  let st = evaluate(&bundle, &revs, &iv, &why);
+  let met_path = opt(&a, &"metrics-log");
+  match iv {
+    Some(t) => {
+      emit_metrics(&met_path, &keys_gauges(t.upper_secs, st.ci_build, st.release, st.policy_sign))?;
+    }
+    None => {
+      emit_metrics(&met_path, &Bytes.new())?;
+    }
+  }
+  emit(&state_json(&st), &opt(&a, &"report"))?;
+  return Ok(match st.ready {
+    true => 0,
+    false => 1,
+  });
+}
+
+fn cmd_ready(a: &Args) -> Int
+  intent "ready を実行し、終了コードを返す"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let r = ready_inner(&a);
+  match r {
+    Ok(code) => {
+      return code;
+    }
+    Err(m) => {
+      console.err(&join3(&"forge-attest: ", &m, &""));
+      return 2;
+    }
+  }
+}
+
+// ---- gate（sigil-orchestra 配備前ゲート） ----
+
+fn gate_inner(a: &Args) -> Result<Int, String>
+  intent "配備マニフェストの全部品を検証し、判定（allow / deny）の JSON を出して、allow なら 0、deny なら 1 を返す"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let iv = time_of_args(&a)?;
+  let root = need(&a, &"root")?;
+  let manifest = read_input(&a, &"manifest", max_manifest_bytes())?;
+  let comps = parse_manifest(&manifest).map_err(|c| manifest_error_text(c))?;
+  let bundle = read_input(&a, &"trust-bundle", max_bundle_bytes())?;
+  let revs = read_input(&a, &"revocations", max_bundle_bytes())?;
+  let lock = read_input(&a, &"lock", max_table_bytes())?;
+  let allow = read_input(&a, &"allowlist", max_table_bytes())?;
+  let policy = read_optional(&a, &"policy", max_policy_bytes())?;
+  let repo = opt(&a, &"repo").unwrap_or("");
+  let inputs = inputs_new(bundle, revs, lock, allow, policy);
+  let mut verdicts = List.new();
+  let mut obs = Bytes.new();
+  let mut met = Bytes.new();
+  let mut mode = "enforce";
+  let mut warn_expired = false;
+  let mut i = 0;
+  while i < comps.len() {
+    match comps.get(i) {
+      Some(c) => {
+        let r = verify_component(&root, &c, &inputs, &iv, &repo)?;
+        obs.extend(&r.observe);
+        met.extend(&r.metrics);
+        mode = r.policy_mode.clone();
+        warn_expired = r.warn_expired;
+        verdicts.push(component_verdict(r.name.clone(), r.artifact_name.clone(), r.sha256.clone(), r.size, r.key_id.clone(), r.reason, r.result_code, r.result_name.clone(), r.action.clone()));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let out = decision_json(&verdicts, &mode, warn_expired, iv.lower_secs, iv.upper_secs);
+  emit_observe(&opt(&a, &"observe-log"), &obs)?;
+  emit_metrics(&opt(&a, &"metrics-log"), &met)?;
+  emit(&out, &opt(&a, &"report"))?;
+  return Ok(match denied_any(&verdicts) {
+    true => 1,
+    false => 0,
+  });
+}
+
+fn denied_any(items: &List<Verdicts>) -> Bool
+  intent "遮断の部品が 1 件でもあるか"
+  requires none
+  ensures none
+  effects none
+{
+  return denied_count(&items) > 0;
+}
+
+fn cmd_gate(a: &Args) -> Int
+  intent "gate を実行し、終了コードを返す"
+  requires none
+  ensures none
+  effects clock, console, fs
+{
+  let r = gate_inner(&a);
+  match r {
+    Ok(code) => {
+      return code;
+    }
+    Err(m) => {
+      console.err(&join3(&"forge-attest: ", &m, &""));
+      return 2;
+    }
+  }
+}
+
 // ---- 入口 ----
 
 pub fn run(argv: &List<String>) -> Int
@@ -833,6 +1023,8 @@ pub fn run(argv: &List<String>) -> Int
     "sign" => parse_args(&argv, &join3(&"key,trust-bundle,revocations,artifact,out,kind,version,built-at,source-repo,source-commit,name,observe-log,", &time, &""), &"dep", &""),
     "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,kind,repo,report,observe-log,metrics-log,", &time, &""), &"measured", &"measured-file"),
     "check-deps" => parse_args(&argv, &join3(&"lock,allowlist,attest,policy,trust-bundle,revocations,repo,report,observe-log,metrics-log,", &time, &""), &"dep,measured", &"measured-file"),
+    "ready" => parse_args(&argv, &join3(&"trust-bundle,revocations,report,metrics-log,", &time, &""), &"", &""),
+    "gate" => parse_args(&argv, &join3(&"manifest,root,trust-bundle,revocations,lock,allowlist,policy,repo,report,observe-log,metrics-log,", &time, &""), &"", &""),
     _ => Err(1),
   };
   match parsed {
@@ -852,12 +1044,12 @@ fn dispatch(a: &Args) -> Int
   ensures result >= 0 && result <= 2
   effects clock, console, fs
 {
-  return match a.command == "sign" {
-    true => cmd_sign(&a),
-    false => match a.command == "verify" {
-      true => cmd_verify(&a),
-      false => cmd_check_deps(&a),
-    },
+  return match a.command {
+    "sign" => cmd_sign(&a),
+    "verify" => cmd_verify(&a),
+    "ready" => cmd_ready(&a),
+    "gate" => cmd_gate(&a),
+    _ => cmd_check_deps(&a),
   };
 }
 

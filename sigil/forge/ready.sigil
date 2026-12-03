@@ -1,0 +1,168 @@
+// 起動と準備完了の分離（ADR 0076 決定 6.2・段 4）。入出力を持たない純粋な部品。
+// 「起動している」（プロセスが動いて応答できる）と「準備完了」（信頼束・失効一覧・時刻がそろい、検証を成功させうる）は別の状態として公開する。
+// sigil-orchestra は、起動を確認してから準備完了を待ち、準備完了になるまで配備前ゲートを通さない（ADR 0074 決定 5 と同じ作法）。
+//
+// 準備完了 = 時刻を使える（sigil-hourglass-time の供給の記録が有効）かつ 信頼束が読める かつ 失効一覧が（信頼束と時刻で）検証できる。
+// どれかが欠けると準備未完了で、理由は最初に欠けたもの（時刻 → 信頼束 → 失効一覧の順）。準備未完了のあいだ、検証は成功させない（fail-closed）。
+//
+// 準備の状態の JSON（キーは辞書順・空白なし・末尾に改行 1 つ。秘密・鍵の公開鍵・成果物の名前を含まない）:
+//   {"checks":{"revocations":"ok","time":"ok","trust_bundle":"ok"},"command":"ready","reason":"ready","ready":true,"schema_version":"1",
+//    "state":"ready","trusted_keys_active":{"ci-build":1,"policy-sign":1,"release":1}}
+// `checks` の値は "ok" か、失敗の語（time: unsynchronized・error_too_large・quality_unknown・out_of_range・invalid_record・stale・missing、
+// trust_bundle・revocations: invalid・missing、検査できなかったときは not_checked）。
+
+module forge.ready
+  targets server
+  trust none
+
+use forge.codec.dec;
+use forge.codec.json_string;
+use forge.codec.lit;
+use forge.keys.TimeInterval;
+use forge.keys.active_keys;
+use forge.keys.parse_revocations;
+use forge.keys.parse_trust_bundle;
+
+pub struct ReadyState {
+  ready: Bool,
+  reason: String,
+  time_check: String,
+  bundle_check: String,
+  revocations_check: String,
+  ci_build: Int,
+  release: Int,
+  policy_sign: Int,
+}
+
+fn ok_or(s: &String) -> String
+  intent "検査の結果の語（空なら ok）"
+  requires none
+  ensures none
+  effects none
+{
+  return match s.byte_len() == 0 {
+    true => "ok",
+    false => s.clone(),
+  };
+}
+
+// `time_fail` は時刻を使えない理由の語（使えるときは空）。`bundle`・`revs` は読めたバイト列（読めなかったときは None）。
+pub fn evaluate(bundle: &Option<Bytes>, revs: &Option<Bytes>, time: &Option<TimeInterval>, time_fail: &String) -> ReadyState
+  intent "時刻・信頼束・失効一覧から、準備完了かどうかと理由・有効な鍵の数を決める（どれかが欠ければ準備未完了）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut time_check = "ok";
+  match time {
+    None => {
+      time_check = match time_fail.byte_len() == 0 {
+        true => "missing",
+        false => time_fail.clone(),
+      };
+    }
+    Some(iv) => {}
+  }
+  let mut bundle_check = "ok";
+  let mut revocations_check = "ok";
+  let mut ci = 0;
+  let mut rel = 0;
+  let mut pol = 0;
+  match bundle {
+    None => {
+      bundle_check = "missing";
+      revocations_check = "not_checked";
+    }
+    Some(bb) => {
+      match parse_trust_bundle(&bb) {
+        Err(e) => {
+          bundle_check = "invalid";
+          revocations_check = "not_checked";
+        }
+        Ok(tb) => {
+          match time {
+            None => {
+              revocations_check = "not_checked";
+            }
+            Some(iv) => {
+              ci = active_keys(&tb, &"ci-build", &iv);
+              rel = active_keys(&tb, &"release", &iv);
+              pol = active_keys(&tb, &"policy-sign", &iv);
+              match revs {
+                None => {
+                  revocations_check = "missing";
+                }
+                Some(rb) => {
+                  match parse_revocations(&rb, &tb, &iv) {
+                    Err(e) => {
+                      revocations_check = "invalid";
+                    }
+                    Ok(r) => {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  let mut reason = "ready";
+  if time_check != "ok" {
+    reason = "time";
+  } else {
+    if bundle_check != "ok" {
+      reason = "trust_bundle";
+    } else {
+      if revocations_check != "ok" {
+        reason = "revocations";
+      }
+    }
+  }
+  return ReadyState { ready: reason == "ready", reason: reason, time_check: ok_or(&time_check), bundle_check: ok_or(&bundle_check), revocations_check: ok_or(&revocations_check), ci_build: ci, release: rel, policy_sign: pol };
+}
+
+pub fn state_name(s: &ReadyState) -> String
+  intent "状態の名前（準備完了なら ready、起動しているが準備未完了なら started）"
+  requires none
+  ensures none
+  effects none
+{
+  return match s.ready {
+    true => "ready",
+    false => "started",
+  };
+}
+
+pub fn state_json(s: &ReadyState) -> Bytes
+  intent "準備の状態の JSON（キーは辞書順・空白なし・末尾に改行 1 つ）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&lit(&"{\"checks\":{\"revocations\":"));
+  out.extend(&json_string(&s.revocations_check));
+  out.extend(&lit(&",\"time\":"));
+  out.extend(&json_string(&s.time_check));
+  out.extend(&lit(&",\"trust_bundle\":"));
+  out.extend(&json_string(&s.bundle_check));
+  out.extend(&lit(&"},\"command\":\"ready\",\"reason\":"));
+  out.extend(&json_string(&s.reason));
+  out.extend(&lit(&",\"ready\":"));
+  out.extend(&lit(&match s.ready {
+    true => "true",
+    false => "false",
+  }));
+  out.extend(&lit(&",\"schema_version\":\"1\",\"state\":"));
+  out.extend(&json_string(&state_name(&s)));
+  out.extend(&lit(&",\"trusted_keys_active\":{\"ci-build\":"));
+  out.extend(&lit(&dec(s.ci_build)));
+  out.extend(&lit(&",\"policy-sign\":"));
+  out.extend(&lit(&dec(s.policy_sign)));
+  out.extend(&lit(&",\"release\":"));
+  out.extend(&lit(&dec(s.release)));
+  out.extend(&lit(&"}}"));
+  out.push(10);
+  return out;
+}
