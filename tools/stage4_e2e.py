@@ -459,6 +459,65 @@ def s_serve_refuse(env):
     check(r.rc == 2, "既存の --port-file は上書きしない")
 
 
+# ---- 場面 6: 表（ロック表・許可表・ポリシー）が読めないとき、準備の状態の本体と HTTP ステータスが一致する ----
+
+def s_serve_tables(env):
+    fx = Fixture(env)
+    fx.sign("a", "a.attest.json")
+    t_fixed = now()
+    vbody = json.dumps({"name": "a", "artifact": "bin/a", "attest": "a.attest.json"})
+    transcripts = []
+    for victim, extra in (("lock.json", ()), ("allow.json", ()), ("policy.json", ("--policy", "policy.json"))):
+        for idx in range(len(env.dirs)):
+            d = env.dirs[idx]
+            open(os.path.join(d, "supply.json"), "wb").write(supply(at=t_fixed))
+            for f in ("lock.json", "allow.json"):
+                if not os.path.exists(os.path.join(d, f)):
+                    shutil.copyfile(os.path.join(d, "bundle.json"), os.path.join(d, f))  # 後で作り直す
+            # 入力を作り直す: 欠けさせるもの以外は正しい内容にする
+            open(os.path.join(d, "lock.json"), "wb").write(op_lock_bytes(fx.deps))
+            open(os.path.join(d, "allow.json"), "wb").write(S3.signed_allow_bytes(
+                [{"name": "dep-a", "source_prefix": "goodnasubi/sigil", "pins": ["v1.0.0"]}], fx.pol))
+            if os.path.exists(os.path.join(d, victim)):
+                os.remove(os.path.join(d, victim))
+            svc = Svc(env, idx, fx, 5, extra)
+            t = []
+            for m, path, body in (("GET", "/readyz", None), ("GET", "/v1/status", None), ("POST", "/v1/reload", None),
+                                  ("POST", "/v1/verify", vbody), ("GET", "/livez", None)):
+                st, _, resp = http(svc.port, m, path, body)
+                t.append((st, resp))
+                if path == "/livez":
+                    check(st == 200, "livez は常に 200")
+                    continue
+                # /v1/status は診断用で常に 200（本体で状態を示す）。それ以外は 503。
+                want = 200 if path == "/v1/status" else 503
+                check(st == want, "%s %s: 表が読めないとき %d のはず: %d %r" % (m, path, want, st, resp))
+                if path != "/v1/verify":
+                    j = json.loads(resp)
+                    check(j["ready"] is False and j["state"] == "started" and j["reason"] == "tables"
+                          and j["checks"]["tables"] == "unreadable", "%s %s: 本体が 503 と食い違う: %r" % (m, path, j))
+            rc, out, err = svc.finish()
+            check(rc == 0, "serve の終了コード: %d %r" % (rc, err))
+            transcripts.append((victim, idx, t))
+    by = {}
+    for victim, idx, t in transcripts:
+        by.setdefault(victim, []).append(t)
+    for victim, ts in by.items():
+        if len(ts) == 2:
+            check(ts[0] == ts[1], "%s: 評価器とネイティブの応答が違う" % victim)
+    # 表が読めるときは、同じ本体で ready になる（tables ok）。
+    for idx in range(len(env.dirs)):
+        d = env.dirs[idx]
+        open(os.path.join(d, "lock.json"), "wb").write(op_lock_bytes(fx.deps))
+        open(os.path.join(d, "allow.json"), "wb").write(S3.signed_allow_bytes(
+            [{"name": "dep-a", "source_prefix": "goodnasubi/sigil", "pins": ["v1.0.0"]}], fx.pol))
+        svc = Svc(env, idx, fx, 1)
+        st, _, resp = http(svc.port, "GET", "/readyz")
+        j = json.loads(resp)
+        check(st == 200 and j["ready"] is True and j["checks"]["tables"] == "ok", "表が読めれば ready: %d %r" % (st, resp))
+        svc.finish()
+
+
 SCENARIOS = [
     ("time_supply", s_time_supply),
     ("metrics", s_metrics),
@@ -466,6 +525,7 @@ SCENARIOS = [
     ("gate", s_gate),
     ("serve", s_serve),
     ("serve_refuse", s_serve_refuse),
+    ("serve_tables", s_serve_tables),
 ]
 
 

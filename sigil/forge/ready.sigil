@@ -29,6 +29,7 @@ pub struct ReadyState {
   time_check: String,
   bundle_check: String,
   revocations_check: String,
+  tables_check: String,
   ci_build: Int,
   release: Int,
   policy_sign: Int,
@@ -119,7 +120,26 @@ pub fn evaluate(bundle: &Option<Bytes>, revs: &Option<Bytes>, time: &Option<Time
       }
     }
   }
-  return ReadyState { ready: reason == "ready", reason: reason, time_check: ok_or(&time_check), bundle_check: ok_or(&bundle_check), revocations_check: ok_or(&revocations_check), ci_build: ci, release: rel, policy_sign: pol };
+  return ReadyState { ready: reason == "ready", reason: reason, time_check: ok_or(&time_check), bundle_check: ok_or(&bundle_check), revocations_check: ok_or(&revocations_check), tables_check: "not_checked", ci_build: ci, release: rel, policy_sign: pol };
+}
+
+// ロック表・許可表・指定したポリシー（検証に要る入力）が読めているかを、準備の状態に含める。
+// `evaluate` は信頼束・失効一覧・時刻だけを見る（`ready` コマンドは表を持たないので `not_checked`）。サービスはこれで、読めない表を準備未完了として表す。
+pub fn with_tables(s: &ReadyState, tables_ok: Bool) -> ReadyState
+  intent "表が読めないとき、準備完了を取り消す（理由は tables。他の理由があればそれを残す）"
+  requires none
+  ensures none
+  effects none
+{
+  let ok = s.ready && tables_ok;
+  let reason = match s.ready && !tables_ok {
+    true => "tables",
+    false => s.reason.clone(),
+  };
+  return ReadyState { ready: ok, reason: reason, time_check: s.time_check.clone(), bundle_check: s.bundle_check.clone(), revocations_check: s.revocations_check.clone(), tables_check: match tables_ok {
+    true => "ok",
+    false => "unreadable",
+  }, ci_build: s.ci_build, release: s.release, policy_sign: s.policy_sign };
 }
 
 pub fn state_name(s: &ReadyState) -> String
@@ -143,6 +163,8 @@ pub fn state_json(s: &ReadyState) -> Bytes
   let mut out = Bytes.new();
   out.extend(&lit(&"{\"checks\":{\"revocations\":"));
   out.extend(&json_string(&s.revocations_check));
+  out.extend(&lit(&",\"tables\":"));
+  out.extend(&json_string(&s.tables_check));
   out.extend(&lit(&",\"time\":"));
   out.extend(&json_string(&s.time_check));
   out.extend(&lit(&",\"trust_bundle\":"));

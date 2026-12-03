@@ -83,6 +83,7 @@ STAGE4_MUTATIONS = [
     ("forge/gate.sigil", "p == \".\" || p == \"..\"", "p == \".\"", "マニフェストのパスの .. を拒否する", "gate"),
     ("forge/gate.sigil", "if has_name(&out, &c.name) {", "if false {", "部品名の重複を拒否する", "gate"),
     ("forge/metrics.sigil", "  return \"other\";\n}\n\npub fn block_reason", "  return kind.clone();\n}\n\npub fn block_reason", "種別のラベルは固定の値に丸める（カーディナリティ）", "metrics"),
+    ("forge/service.sigil", "&why), tables_ok(&ld));", "&why), true);", "表が読めないとき、準備の状態の本体も未完了にする（HTTP ステータスと一致）", "serve_tables"),
     ("forge/httpmini.sigil", "return host.as_bytes() == a || host.as_bytes() == b;", "return true;", "Host はループバックの名前とポートだけ受ける", "serve"),
 ]
 

@@ -52,6 +52,7 @@ use forge.policy.max_policy_bytes;
 use forge.ready.ReadyState;
 use forge.ready.evaluate;
 use forge.ready.state_json;
+use forge.ready.with_tables;
 use forge.store.read_limited;
 use forge.store.write_new;
 
@@ -143,7 +144,7 @@ fn current_state(cfg: &Config, ld: &Loaded) -> (ReadyState, Option<TimeInterval>
   effects clock, fs
 {
   let (iv, why) = supply_status(&cfg.supply);
-  let st = evaluate(&ld.bundle, &ld.revs, &iv, &why);
+  let st = with_tables(&evaluate(&ld.bundle, &ld.revs, &iv, &why), tables_ok(&ld));
   return (st, iv);
 }
 
@@ -153,7 +154,7 @@ fn is_ready(st: &ReadyState, ld: &Loaded) -> Bool
   ensures none
   effects none
 {
-  return st.ready && tables_ok(&ld);
+  return st.ready;
 }
 
 fn status_resp(st: &ReadyState, ld: &Loaded) -> Resp
