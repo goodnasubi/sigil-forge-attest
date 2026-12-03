@@ -1,0 +1,219 @@
+// sigil-argus-observe 契約のメトリクス（ADR 0076 決定 4.2・ADR 0067 決定 3）の NDJSON 生成。入出力を持たない純粋な部品。
+// 1 行 1 サンプル、キーは辞書順・空白なし、末尾に改行 1 つ。部品接頭辞は `forge_attest_`。
+//
+//   {"component":"sigil-forge-attest","labels":{"artifact_kind":"native-binary","component":"sigil-forge-attest","policy_mode":"enforce","result":"Verified"},
+//    "name":"forge_attest_verifications_total","ts":"2026-01-01T00:00:00Z","type":"counter","value":1}
+//
+// 正規化（ADR 0067 決定 3.3）:
+//   - `component` を必ず `labels["component"]` にも入れる。ラベルは 1 サンプルに最大 10 個（本部品は最大 4 個）。
+//   - ラベルの値は有限集合に限る。`result` は 7 分類、`policy_mode` は warn / enforce、`artifact_kind` は固定の種別か "other" / "unknown"、
+//     `reason` は遮断した分類（snake_case の 6 値）、`scope` は鍵の用途（ci-build / release / policy-sign）。
+//     コミット SHA・ファイルパス・任意の依存名・key_id・成果物名はラベルに入れない（高カーディナリティ）。
+//   - CLI は 1 回の実行が 1 つのプロセスなので、Counter は「この実行での増分」（値 1）を出す。常駐のサービスは累積値を出す。
+// 非出力契約: 秘密鍵・Secret の中身・未検証の生バイト列・認証トークンは一切出さない（ラベルに固定の語彙だけを通す）。
+
+module forge.metrics
+  targets server
+  trust none
+
+use forge.codec.dec;
+use forge.codec.json_string;
+use forge.codec.lit;
+use forge.report.format_rfc3339_utc;
+
+pub fn max_labels() -> Int
+  intent "メトリクス 1 サンプルのラベル数の上限（ADR 0067 決定 3.3）"
+  requires none
+  ensures result == 10
+  effects none
+{
+  return 10;
+}
+
+pub fn component_name() -> String
+  intent "出力元部品名（正規化規則の labels[component]）"
+  requires none
+  ensures result == "sigil-forge-attest"
+  effects none
+{
+  return "sigil-forge-attest";
+}
+
+pub fn norm_result(name: &String) -> String
+  intent "検証結果のラベル値（7 分類のどれか。それ以外は \"Other\"）"
+  requires none
+  ensures none
+  effects none
+{
+  if name == "Verified" || name == "Unsigned" || name == "UnverifiedDependency" || name == "ExpiredKey" || name == "InvalidSignature" || name == "RevokedKey" || name == "PolicyError" {
+    return name.clone();
+  }
+  return "Other";
+}
+
+pub fn norm_mode(mode: &String) -> String
+  intent "ポリシーモードのラベル値（warn / enforce。それ以外は enforce に倒す）"
+  requires none
+  ensures none
+  effects none
+{
+  return match mode == "warn" {
+    true => "warn",
+    false => "enforce",
+  };
+}
+
+pub fn norm_kind(kind: &String) -> String
+  intent "成果物の種別のラベル値（固定の種別だけを通す。空は \"unknown\"、それ以外は \"other\"）"
+  requires none
+  ensures none
+  effects none
+{
+  if kind.byte_len() == 0 {
+    return "unknown";
+  }
+  if kind == "native-binary" || kind == "container-image" || kind == "archive" || kind == "source-bundle" || kind == "manifest" || kind == "dep-lock" || kind == "release-bundle" {
+    return kind.clone();
+  }
+  return "other";
+}
+
+pub fn block_reason(res: &String) -> String
+  intent "遮断の理由のラベル値（遮断した分類の snake_case。分類外は \"other\"）"
+  requires none
+  ensures none
+  effects none
+{
+  return match res {
+    "Unsigned" => "unsigned",
+    "UnverifiedDependency" => "unverified_dependency",
+    "ExpiredKey" => "expired_key",
+    "InvalidSignature" => "invalid_signature",
+    "RevokedKey" => "revoked_key",
+    "PolicyError" => "policy_error",
+    _ => "other",
+  };
+}
+
+pub fn norm_scope(scope: &String) -> String
+  intent "鍵の用途のラベル値（ci-build / release / policy-sign。それ以外は \"other\"）"
+  requires none
+  ensures none
+  effects none
+{
+  if scope == "ci-build" || scope == "release" || scope == "policy-sign" {
+    return scope.clone();
+  }
+  return "other";
+}
+
+fn sample(ts_secs: Int, name: &String, kind: &String, value: Int, labels: &Bytes) -> Bytes
+  intent "メトリクス 1 行（labels はキーが辞書順の {…} の本体。component はここで加える）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&lit(&"{\"component\":"));
+  out.extend(&json_string(&component_name()));
+  out.extend(&lit(&",\"labels\":{"));
+  out.extend(&labels);
+  out.extend(&lit(&"},\"name\":"));
+  out.extend(&json_string(&name));
+  out.extend(&lit(&",\"ts\":"));
+  out.extend(&json_string(&format_rfc3339_utc(ts_secs)));
+  out.extend(&lit(&",\"type\":"));
+  out.extend(&json_string(&kind));
+  out.extend(&lit(&",\"value\":"));
+  out.extend(&lit(&dec(value)));
+  out.push(125);
+  out.push(10);
+  return out;
+}
+
+fn label(out: &mut Bytes, first: Bool, key: &String, value: &String)
+  intent "ラベル 1 つを追加する（2 つ目以降はコンマを前に付ける）"
+  requires none
+  ensures none
+  effects none
+{
+  if !first {
+    out.push(44);
+  }
+  out.extend(&json_string(&key));
+  out.push(58);
+  out.extend(&json_string(&value));
+}
+
+fn component_label(out: &mut Bytes, first: Bool)
+  intent "labels[component]（正規化規則）"
+  requires none
+  ensures none
+  effects none
+{
+  label(&mut out, first, &"component", &component_name());
+}
+
+// forge_attest_verifications_total{artifact_kind, component, policy_mode, result}。遮断のときは forge_attest_policy_blocks_total{artifact_kind, component, reason} も続ける。
+pub fn verify_metrics(ts_secs: Int, result_name: &String, policy_mode: &String, artifact_kind: &String, blocked: Bool) -> Bytes
+  intent "成果物検証 1 件のメトリクス行（verifications_total と、遮断なら policy_blocks_total）"
+  requires none
+  ensures none
+  effects none
+{
+  let kind = norm_kind(&artifact_kind);
+  let res = norm_result(&result_name);
+  let mut l = Bytes.new();
+  label(&mut l, true, &"artifact_kind", &kind);
+  component_label(&mut l, false);
+  label(&mut l, false, &"policy_mode", &norm_mode(&policy_mode));
+  label(&mut l, false, &"result", &res);
+  let mut out = sample(ts_secs, &"forge_attest_verifications_total", &"counter", 1, &l);
+  if blocked {
+    let mut b = Bytes.new();
+    label(&mut b, true, &"artifact_kind", &kind);
+    component_label(&mut b, false);
+    label(&mut b, false, &"reason", &block_reason(&res));
+    out.extend(&sample(ts_secs, &"forge_attest_policy_blocks_total", &"counter", 1, &b));
+  }
+  return out;
+}
+
+// forge_attest_dependency_checks_total{component, policy_mode, result}。
+pub fn dep_metrics(ts_secs: Int, result_name: &String, policy_mode: &String) -> Bytes
+  intent "依存チェック 1 件のメトリクス行（dependency_checks_total）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut l = Bytes.new();
+  component_label(&mut l, true);
+  label(&mut l, false, &"policy_mode", &norm_mode(&policy_mode));
+  label(&mut l, false, &"result", &norm_result(&result_name));
+  return sample(ts_secs, &"forge_attest_dependency_checks_total", &"counter", 1, &l);
+}
+
+// forge_attest_trusted_keys_active{component, scope}（Gauge）。用途ごとに 1 行（3 行）。
+pub fn keys_gauge(ts_secs: Int, scope: &String, count: Int) -> Bytes
+  intent "有効な信頼公開鍵の数のゲージ 1 行（用途ごと）"
+  requires count >= 0
+  ensures none
+  effects none
+{
+  let mut l = Bytes.new();
+  component_label(&mut l, true);
+  label(&mut l, false, &"scope", &norm_scope(&scope));
+  return sample(ts_secs, &"forge_attest_trusted_keys_active", &"gauge", count, &l);
+}
+
+pub fn keys_gauges(ts_secs: Int, ci_build: Int, release: Int, policy_sign: Int) -> Bytes
+  intent "3 つの用途のゲージ行をまとめる"
+  requires ci_build >= 0 && release >= 0 && policy_sign >= 0
+  ensures none
+  effects none
+{
+  let mut out = keys_gauge(ts_secs, &"ci-build", ci_build);
+  out.extend(&keys_gauge(ts_secs, &"release", release));
+  out.extend(&keys_gauge(ts_secs, &"policy-sign", policy_sign));
+  return out;
+}

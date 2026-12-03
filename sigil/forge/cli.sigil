@@ -55,6 +55,8 @@ use forge.keys.parse_revocations;
 use forge.keys.parse_trust_bundle;
 use forge.keys.time_interval;
 use forge.keys.within;
+use forge.metrics.dep_metrics;
+use forge.metrics.verify_metrics;
 use forge.observe.observe_input;
 use forge.observe.observe_ndjson;
 use forge.policy.Action;
@@ -79,6 +81,10 @@ use forge.store.load_private_key;
 use forge.store.read_limited;
 use forge.store.sha256_file;
 use forge.store.write_new;
+use forge.timesrc.fresh;
+use forge.timesrc.max_supply_bytes;
+use forge.timesrc.parse_supply;
+use forge.timesrc.supply_error_text;
 use forge.verify.verify;
 
 fn usage() -> String
@@ -129,18 +135,43 @@ fn need(a: &Args, name: &String) -> Result<String, String>
   return opt(&a, &name).ok_or(join3(&"missing required flag --", &name, &""));
 }
 
+fn time_of_supply(path: &String) -> Result<TimeInterval, String>
+  intent "sigil-hourglass-time の供給の記録（--time-supply）から UTC 誤差区間を得る（供給できない・不正・古いときは失敗。fail-closed）"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let data = read_limited(&path, max_supply_bytes()).map_err(|c| io_message(&"the --time-supply file", c))?;
+  let iv = parse_supply(&data).map_err(|c| supply_error_text(c))?;
+  let now = clock.unix_seconds().ok_or("the system clock is unavailable")?;
+  if !fresh(&iv, now) {
+    return Err("time supply record is stale or disagrees with the host clock");
+  }
+  return Ok(iv);
+}
+
 fn time_of_args(a: &Args) -> Result<TimeInterval, String>
   intent "時刻の誤差区間（--time-lower/--time-upper、または --clock-error。どちらもなければ失敗）"
   requires none
   ensures none
-  effects clock
+  effects clock, fs
 {
   let lo = opt(&a, &"time-lower");
   let hi = opt(&a, &"time-upper");
   let ce = opt(&a, &"clock-error");
+  let sup = opt(&a, &"time-supply");
   let has_explicit = lo.is_some() || hi.is_some();
   if has_explicit && ce.is_some() {
     return Err("give either --time-lower/--time-upper or --clock-error, not both");
+  }
+  if sup.is_some() && (has_explicit || ce.is_some()) {
+    return Err("give only one time source: --time-supply, --time-lower/--time-upper, or --clock-error");
+  }
+  match sup {
+    Some(path) => {
+      return time_of_supply(&path);
+    }
+    None => {}
   }
   if has_explicit {
     let l = parse_nat(&lo.ok_or("missing required flag --time-lower")?).ok_or("--time-lower is not a non-negative integer")?;
@@ -159,9 +190,9 @@ fn time_of_args_optional(a: &Args) -> Result<Option<TimeInterval>, String>
   intent "任意の時刻フラグ（指定なしなら None。指定ありなら厳格に読む）"
   requires none
   ensures none
-  effects clock
+  effects clock, fs
 {
-  let has_any = opt(&a, &"time-lower").is_some() || opt(&a, &"time-upper").is_some() || opt(&a, &"clock-error").is_some();
+  let has_any = opt(&a, &"time-lower").is_some() || opt(&a, &"time-upper").is_some() || opt(&a, &"clock-error").is_some() || opt(&a, &"time-supply").is_some();
   if !has_any {
     return Ok(None);
   }
@@ -282,6 +313,21 @@ fn emit_observe(path: &Option<String>, ndjson: &Bytes) -> Result<Unit, String>
     None => {}
     Some(p) => {
       write_new(&p, &ndjson).map_err(|c| io_message(&"the observe log file", c))?;
+    }
+  }
+  return Ok(unit_value());
+}
+
+fn emit_metrics(path: &Option<String>, ndjson: &Bytes) -> Result<Unit, String>
+  intent "--metrics-log が指定されていれば、メトリクスの NDJSON を排他的に書き出す"
+  requires none
+  ensures none
+  effects fs
+{
+  match path {
+    None => {}
+    Some(p) => {
+      write_new(&p, &ndjson).map_err(|c| io_message(&"the metrics log file", c))?;
     }
   }
   return Ok(unit_value());
@@ -497,8 +543,10 @@ fn verify_inner(a: &Args) -> Result<Int, String>
     }
     None => {}
   }
+  let met = verify_metrics(iv.upper_secs, &verdict_name(&o.verdict), &mode_name(&o.mode), &kind, action_code(&o.action) == 2);
   let obs = observe_input(iv.upper_secs, level_name(&o.action), verify_msg(&o.action), "artifact_verify", verdict_name(&o.verdict), mode_name(&o.mode), kind, art_name, sha, o.key_id, repo, o.dep_name, o.warn_expired);
   emit_observe(&obs_path, &observe_ndjson(&obs))?;
+  emit_metrics(&opt(&a, &"metrics-log"), &met)?;
   emit(&report_json(&r), &report_path)?;
   return Ok(match action_code(&o.action) == 2 {
     true => 1,
@@ -726,6 +774,10 @@ fn check_deps_inner(a: &Args) -> Result<Int, String>
     Some(iv) => Some((iv.lower_secs, iv.upper_secs)),
     None => None,
   };
+  let rep_time_secs = match opt_iv.clone() {
+    Some(iv) => Some(iv.upper_secs),
+    None => None,
+  };
   let r = report_input("check-deps", None, failures, "", mode_name(&mode), reason, verdict_code(&verdict), verdict_name(&verdict), action_name(&act), rep_time, warn_expired);
   if obs_path.is_some() {
     let ts_secs = match opt_iv {
@@ -734,6 +786,14 @@ fn check_deps_inner(a: &Args) -> Result<Int, String>
     };
     let obs = observe_input(ts_secs, level_name(&act), dep_msg(&act), "dep_check", verdict_name(&verdict), mode_name(&mode), "", "", "", "", repo, dep_name, warn_expired);
     emit_observe(&obs_path, &observe_ndjson(&obs))?;
+  }
+  let met_path = opt(&a, &"metrics-log");
+  if met_path.is_some() {
+    let met_ts = match rep_time_secs {
+      Some(t) => t,
+      None => clock.unix_seconds().ok_or("the system clock is unavailable")?,
+    };
+    emit_metrics(&met_path, &dep_metrics(met_ts, &verdict_name(&verdict), &mode_name(&mode)))?;
   }
   emit(&report_json(&r), &report_path)?;
   return Ok(match action_code(&act) == 2 {
@@ -768,11 +828,11 @@ pub fn run(argv: &List<String>) -> Int
   ensures result >= 0 && result <= 2
   effects clock, console, fs
 {
-  let time = "time-lower,time-upper,clock-error";
+  let time = "time-lower,time-upper,clock-error,time-supply";
   let parsed = match argv.get(0).map(|v| v.clone()).unwrap_or("") {
     "sign" => parse_args(&argv, &join3(&"key,trust-bundle,revocations,artifact,out,kind,version,built-at,source-repo,source-commit,name,observe-log,", &time, &""), &"dep", &""),
-    "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,kind,repo,report,observe-log,", &time, &""), &"measured", &"measured-file"),
-    "check-deps" => parse_args(&argv, &join3(&"lock,allowlist,attest,policy,trust-bundle,revocations,repo,report,observe-log,", &time, &""), &"dep,measured", &"measured-file"),
+    "verify" => parse_args(&argv, &join3(&"artifact,trust-bundle,revocations,lock,allowlist,attest,policy,kind,repo,report,observe-log,metrics-log,", &time, &""), &"measured", &"measured-file"),
+    "check-deps" => parse_args(&argv, &join3(&"lock,allowlist,attest,policy,trust-bundle,revocations,repo,report,observe-log,metrics-log,", &time, &""), &"dep,measured", &"measured-file"),
     _ => Err(1),
   };
   match parsed {
