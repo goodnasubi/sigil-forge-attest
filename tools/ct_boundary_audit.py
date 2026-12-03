@@ -118,9 +118,12 @@ def audit(sources):
             if call in body:
                 problems.append("%s: 秘密を扱う関数に出力呼び出し %r がある" % (key, call))
         # 比較は、署名の結果（`Result` の失敗）や長さなど公開の値だけ。秘密の名前（key・secret・scalar・private）が比較の左右にあるものを拒否する。
-        for line in body.splitlines():
-            if COMPARE.search(line) and re.search(r"(?i)\b(secret|scalar|private_key|priv)\b", line) and not line.strip().startswith(("fn ", "pub fn ")) and "->" not in line:
-                problems.append("%s: 秘密の名前を含む比較がある: %s" % (key, line.strip()))
+        # 物理行ではなく文（`;`・`{`・`}` で区切った式）の単位で見る（比較が複数行にまたがっても見逃さない）。関数の先頭（シグネチャ）は除く。
+        stmts = re.split(r"[;{}]", body.split("{", 1)[1] if "{" in body else body)
+        for st in stmts:
+            st = " ".join(st.split())
+            if COMPARE.search(st) and re.search(r"(?i)\b(secret|scalar|private_key|priv)\b", st) and "->" not in st:
+                problems.append("%s: 秘密の名前を含む比較がある: %s" % (key, st))
     # 5. 公開鍵の照合は ct_eq（cli の sign）。
     cli = strip(sources["cli.sigil"])
     if "ct_eq(&entry.public_key, &public_key)" not in cli:
@@ -144,6 +147,7 @@ def selftest(sources):
     fails("公開鍵の照合を == にする", ("cli.sigil", "ct_eq(&entry.public_key, &public_key)", "entry.public_key == public_key"))
     fails("秘密を持つ関数を足す", ("sign.sigil", "pub fn key_id_of(", "pub fn leak(private_key: &EcdsaP256PrivateKey) -> Int\n{\n  return 0;\n}\n\npub fn key_id_of("))
     fails("文字列の中の // の後ろに秘密依存の分岐を隠す", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "let url = \"https://example.com\"; if scalar.get(0).unwrap_or(0) == 0 { return Err(1); }\n  let secret = Secret.from_bytes(scalar);"))
+    fails("複数行にまたがる秘密依存の比較", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "if scalar.get(0).unwrap_or(0)\n    == 0 { return Err(1); }\n  let secret = Secret.from_bytes(scalar);"))
     fails("秘密の比較を足す", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "let secret = Secret.from_bytes(scalar);\n  if scalar == secret { return Err(1); }"))
 
 
@@ -159,7 +163,7 @@ def main():
         sys.exit(1)
     selftest(sources)
     print("定数時間境界の確認: 暗号部品の使用箇所 %d ファイル・秘密を持つ型を扱う関数 %d 件が期待表と一致し、秘密の比較・出力・expose がない"
-          % (len(seen_uses), len(secret_funcs)) + "（検査自体も、壊した複製 7 通りを検出する）")
+          % (len(seen_uses), len(secret_funcs)) + "（検査自体も、壊した複製 8 通りを検出する）")
 
 
 if __name__ == "__main__":
