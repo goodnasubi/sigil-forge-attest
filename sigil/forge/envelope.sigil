@@ -291,7 +291,88 @@ pub fn parse_json(data: &Bytes, limit: Int) -> Result<JsonValue, EnvelopeError>
   if data.byte_len() > limit {
     return Err(EnvelopeError.TooLarge);
   }
+  if !members_ok(&data) {
+    return Err(EnvelopeError.BadJson);
+  }
   return json.parse(&data).map_err(|e| EnvelopeError.BadJson);
+}
+
+// 1 つのオブジェクトのメンバー数の上限。本部品の文書のオブジェクトは、どれも 12 個以下（ペイロード 8・証明 5・依存 4・鍵 6 など）。
+// 標準の `json.parse` は、重複キーの検査がメンバー数の 2 乗に比例する（段 5 のファジングで確認: 5,000 個で約 4 秒、20,000 個で約 55 秒）ので、
+// 256 KiB の入力でも長時間 CPU を使えてしまう。そこで、解析の前に、線形の走査でメンバー数の多いオブジェクトを拒否する。
+pub fn max_members() -> Int
+  intent "1 つのオブジェクトのメンバー数の上限"
+  requires none
+  ensures none
+  effects none
+{
+  return 32;
+}
+
+// 文字列の外の `:` を、いまのオブジェクトのメンバー数として数える（深さは json.parse と同じ 64 まで。それより深ければ拒否）。
+pub fn members_ok(data: &Bytes) -> Bool
+  intent "どのオブジェクトも max_members() 個以下で、入れ子が 64 以下か（線形時間）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut st = Bytes.new();
+  let mut k = 0;
+  while k < 64 {
+    st.push(0);
+    k = k + 1;
+  }
+  let mut depth = 0;
+  let mut in_str = false;
+  let mut esc = false;
+  let mut i = 0;
+  while i < data.byte_len() {
+    let c = data.get(i).unwrap_or(0);
+    i = i + 1;
+    if in_str {
+      if esc {
+        esc = false;
+      } else {
+        if c == 92 {
+          esc = true;
+        } else {
+          if c == 34 {
+            in_str = false;
+          }
+        }
+      }
+    } else {
+      if c == 34 {
+        in_str = true;
+      } else {
+        if c == 123 || c == 91 {
+          if depth >= 64 {
+            return false;
+          }
+          st.set(depth, match c == 123 {
+            true => 0,
+            false => 255,
+          });
+          depth = depth + 1;
+        } else {
+          if (c == 125 || c == 93) && depth > 0 {
+            depth = depth - 1;
+          } else {
+            if c == 58 && depth > 0 {
+              let top = st.get(depth - 1).unwrap_or(255);
+              if top != 255 {
+                if top + 1 > max_members() {
+                  return false;
+                }
+                st.set(depth - 1, top + 1);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
 }
 
 // ---- 値の検査 ----

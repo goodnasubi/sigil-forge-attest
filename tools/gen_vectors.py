@@ -282,6 +282,11 @@ case("enforce with extra field is a policy error", None, "PolicyError", 11, pol=
 case("policy not JSON is a policy error", None, "PolicyError", 11, pol=b"warn")
 CASES[:] = [c for c in CASES if c is not None]
 
+# 署名 (r, s) の対（r, n - s）も、同じメッセージの有効な署名である（ECDSA の可鍛性。ADR 0064 決定 2 は low-S を要求しない）。
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
+_r, _s = decode_dss_signature(bytes.fromhex(CI.sign(PREFIX + canon(P))))
+TWIN_DER = encode_dss_signature(_r, N - _s)
+
 # その他の固定値（正規化・署名の対象・署名・key_id・暦）
 MISC = [
     canon(P).hex(),                                             # 0: 正規化済みペイロード
@@ -293,6 +298,7 @@ MISC = [
     canon(envelope(P, CI)).hex(),                               # 6: 正規化したエンベロープ
     canon({"revocations": [rev(LEAKED, 'say "hi" \\ done'), rev(GONE)]}).hex(),     # 7: 失効一覧の正規化済みペイロード
     json.dumps([d for d in [DEP1]]).encode().hex(),             # 8: 予備
+    TWIN_DER.hex(),                                             # 9: CI 鍵の署名の (r, n - s) 版（high-S。ADR 0064 は low-S を要求しない）
 ]
 # 暦: (文字列, Unix 秒 または -1)
 DATES = [

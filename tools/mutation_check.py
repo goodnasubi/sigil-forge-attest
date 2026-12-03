@@ -87,6 +87,38 @@ STAGE4_MUTATIONS = [
     ("forge/httpmini.sigil", "return host.as_bytes() == a || host.as_bytes() == b;", "return true;", "Host はループバックの名前とポートだけ受ける", "serve"),
 ]
 
+# 段 5: members_ok（巨大な 1 オブジェクトの二乗時間を避ける線形の事前検査）の変異。ファジング試験の group4 で検出する。
+STAGE5_MUTATIONS = [
+    ("forge/envelope.sigil", "if top + 1 > max_members() {", "if top + 1 > max_members() + 1 {", "1 オブジェクトのメンバー数の上限（32）", "group4"),
+    ("forge/envelope.sigil", "if c == 58 && depth > 0 {", "if c == 59 && depth > 0 {", "文字列の外の : を数える", "group4"),
+    ("forge/envelope.sigil", "if depth >= 64 {", "if depth >= 63 {", "入れ子の深さの上限（64）", "group4"),
+]
+
+
+def run_stage5(sigil, root, m):
+    f, a, b, why, entry = m
+    with tempfile.TemporaryDirectory() as tmp:
+        work = os.path.join(tmp, "sigil")
+        shutil.copytree(root, work)
+        p = os.path.join(work, f)
+        s = open(p, encoding="utf-8").read()
+        if a not in s:
+            return (m, "MISSING")
+        open(p, "w", encoding="utf-8").write(s.replace(a, b, 1))
+        exe = os.path.join(tmp, "mut5_bin")
+        if shutil.which("cc") is None or platform.system() != "Linux" or platform.machine() != "x86_64":
+            r = subprocess.run([sigil, "run", "--root", ".", "forgetest/fuzztest.sigil", entry], cwd=work, capture_output=True, text=True, timeout=1200)
+        else:
+            r = subprocess.run([sigil, "build", "--root", ".", "forgetest/fuzztest.sigil", entry, "-o", exe], cwd=work, capture_output=True, text=True, timeout=600)
+            if r.returncode != 0:
+                return (m, "BUILD_ERR: " + (r.stdout + r.stderr)[-300:])
+            try:
+                r = subprocess.run([exe], cwd=work, capture_output=True, text=True, timeout=120)
+            except subprocess.TimeoutExpired:
+                return (m, "FAILED")
+        out = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "NO_OUTPUT"
+        return (m, out)
+
 
 def run_stage4(sigil, root, m):
     f, a, b, why, scenario = m
@@ -151,6 +183,15 @@ def main():
                 bad.append("段 4 の変異の元の記述が見つからない: %s: %s" % (m[0], m[1]))
             elif out.startswith("BUILD_ERR"):
                 bad.append("段 4 の変異の複製が動かない: %s: %s: %s" % (m[0], m[1], out))
+            elif out == "0":
+                survived.append((m[0], m[1], m[3]))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for m, out in ex.map(lambda m: run_stage5(sigil, root, m), STAGE5_MUTATIONS):
+            applied += 1
+            if out == "MISSING":
+                bad.append("段 5 の変異の元の記述が見つからない: %s: %s" % (m[0], m[1]))
+            elif out.startswith("BUILD_ERR") or out == "NO_OUTPUT":
+                bad.append("段 5 の変異の複製が動かない: %s: %s: %s" % (m[0], m[1], out))
             elif out == "0":
                 survived.append((m[0], m[1], m[3]))
     if bad:
