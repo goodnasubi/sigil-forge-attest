@@ -124,6 +124,11 @@ def audit(sources):
             st = " ".join(st.split())
             if COMPARE.search(st) and re.search(r"(?i)\b(secret|scalar|private_key|priv)\b", st) and "->" not in st:
                 problems.append("%s: 秘密の名前を含む比較がある: %s" % (key, st))
+            # 分岐の選択子（match・if・while・for）に秘密の名前が現れるのは、std の関数の呼び出し結果（Result）を直接見る場合だけ許す。
+            m = re.match(r"(?:\}\s*)?(?:else\s+)?(match|if|while|for)\b(.*)$", st)
+            if m and re.search(r"(?i)\b(secret|scalar|private_key|priv)\b", m.group(2)):
+                if not re.match(r"^\s*(?:let\s+\w+\s*=\s*)?(?:Ok|Err|Some|None)?\(?\s*(?:sign_message|ecdsa_p256_sign|ecdsa_p256_public_key|load_private_key|EcdsaP256PrivateKey\.from_secret)\(", m.group(2)):
+                    problems.append("%s: 秘密の名前を含む分岐の選択子がある: %s" % (key, st))
     # 5. 公開鍵の照合は ct_eq（cli の sign）。
     cli = strip(sources["cli.sigil"])
     if "ct_eq(&entry.public_key, &public_key)" not in cli:
@@ -148,6 +153,7 @@ def selftest(sources):
     fails("秘密を持つ関数を足す", ("sign.sigil", "pub fn key_id_of(", "pub fn leak(private_key: &EcdsaP256PrivateKey) -> Int\n{\n  return 0;\n}\n\npub fn key_id_of("))
     fails("文字列の中の // の後ろに秘密依存の分岐を隠す", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "let url = \"https://example.com\"; if scalar.get(0).unwrap_or(0) == 0 { return Err(1); }\n  let secret = Secret.from_bytes(scalar);"))
     fails("複数行にまたがる秘密依存の比較", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "if scalar.get(0).unwrap_or(0)\n    == 0 { return Err(1); }\n  let secret = Secret.from_bytes(scalar);"))
+    fails("秘密依存の match", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "match scalar.get(0).unwrap_or(0) { 0 => { return Err(1); } _ => {} }\n  let secret = Secret.from_bytes(scalar);"))
     fails("秘密の比較を足す", ("store.sigil", "let secret = Secret.from_bytes(scalar);", "let secret = Secret.from_bytes(scalar);\n  if scalar == secret { return Err(1); }"))
 
 
@@ -163,7 +169,7 @@ def main():
         sys.exit(1)
     selftest(sources)
     print("定数時間境界の確認: 暗号部品の使用箇所 %d ファイル・秘密を持つ型を扱う関数 %d 件が期待表と一致し、秘密の比較・出力・expose がない"
-          % (len(seen_uses), len(secret_funcs)) + "（検査自体も、壊した複製 8 通りを検出する）")
+          % (len(seen_uses), len(secret_funcs)) + "（検査自体も、壊した複製 9 通りを検出する）")
 
 
 if __name__ == "__main__":
