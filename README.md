@@ -1,5 +1,12 @@
 # sigil-forge-attest
 
+> **English summary** — Supply-chain provenance for Sigil: signing and verifying build artifacts and checking dependency origins, so artifacts of unknown origin do not pass.
+>
+> Stages 1-4 implemented (pure verification core, key storage and local CLI, dependency checks and CI integration, observability/verification service). Pre-release verification (stage 5) is not included.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 ビルド成果物への署名と検証、依存関係の出所チェックを行う、サプライチェーンの出所証明。作った物に鍛冶場の刻印を押し、出所の分からない物を通さない。
 
 ## ドキュメント
